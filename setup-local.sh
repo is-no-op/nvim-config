@@ -1,6 +1,6 @@
 #!/bin/bash
-# macOS setup for nvim-local: the same Neovim layout, with a local model (MLX) in the chat pane
-# instead of Claude. Safe to re-run. Apple Silicon only.
+# macOS setup for nvim-local: the same Neovim layout, with a local model (llama.cpp's llama-server)
+# in the chat pane instead of Claude. Safe to re-run. Apple Silicon only.
 #
 #   ~/.config/nvim/setup-local.sh [--no-models]      (or: setup.sh --local / --both)
 #
@@ -8,21 +8,20 @@
 #   ~/.config/nvim-local       config for NVIM_APPNAME=nvim-local: symlinks into this repo, plus a
 #                              generated lazy-lock.json and a prompts/ folder for your own prompts
 #   ~/.local/bin/nvim-local    the launcher (symlink to local-ai/bin/nvim-local)
-#   ~/.local/share/mlx-lm/venv Python venv with mlx-lm (versions pinned in local-ai/server/requirements.txt)
-#   Hugging Face cache         the two models (~12 GB) unless --no-models
+#   llama.cpp (Homebrew)       llama-server, which serves the models in local-ai/server/presets.ini
+#   Hugging Face cache         the model(s) in presets.ini (~9 GB) unless --no-models
 # It never overwrites a file you changed: anything in the way that isn't one of its own links (or
 # identical to the repo copy) stops the script with instructions.
 #
-# Testing only: SETUP_SKIP_PACKAGES=1 skips Homebrew, pip and model downloads (verifies what exists).
-# Overrides: NVIM_LOCAL_VENV (venv path), NVIM_LOCAL_BIN_DIR (launcher dir, default ~/.local/bin).
-# The launcher reads NVIM_LOCAL_VENV and NVIM_LOCAL_PORT when it runs, so if you override them,
-# export them in your shell profile too, not just for this script.
+# Testing only: SETUP_SKIP_PACKAGES=1 skips Homebrew and model downloads (verifies what exists);
+# SETUP_SKIP_PLUGINS=1 skips installing plugins, language servers and parsers.
+# Overrides: NVIM_LOCAL_BIN_DIR (launcher dir, default ~/.local/bin). The launcher reads
+# NVIM_LOCAL_PORT and NVIM_LOCAL_LLAMA_SERVER when it runs, so export overrides in your shell profile.
 set -eu -o pipefail
 
-# Keep in sync with local-ai/config/lua/local_ai/codecompanion.lua (MODELS) and
-# local-ai/bin/nvim-local (DEFAULT_MODEL).
-MODELS="mlx-community/gemma-4-12B-it-4bit mlx-community/Ministral-3-8B-Instruct-2512-4bit"
-MODELS_GB=13 # free space needed for the downloads, with some headroom
+# Models come from local-ai/server/presets.ini (the hf-repo lines of its sections; the server loads
+# them from the Hugging Face cache with --offline). MODELS_GB: free space needed, with headroom.
+MODELS_GB=10
 
 say() { printf '\n==> %s\n' "$*"; }
 die() {
@@ -49,7 +48,7 @@ done
 unset NVIM_APPNAME
 REPO_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 LOCAL_SRC="$REPO_DIR/local-ai"
-for v in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME HF_HOME HF_HUB_CACHE NVIM_LOCAL_VENV NVIM_LOCAL_BIN_DIR; do
+for v in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME HF_HOME HF_HUB_CACHE NVIM_LOCAL_BIN_DIR; do
 	eval "val=\${$v:-/}"
 	case "$val" in
 	/*) ;;
@@ -57,14 +56,13 @@ for v in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME HF_HOME HF_
 	esac
 done
 TARGET="${XDG_CONFIG_HOME:-$HOME/.config}/nvim-local"
-VENV="${NVIM_LOCAL_VENV:-$HOME/.local/share/mlx-lm/venv}"
 BIN_DIR="${NVIM_LOCAL_BIN_DIR:-$HOME/.local/bin}"
-REQS="$LOCAL_SRC/server/requirements.txt"
+PRESETS="$LOCAL_SRC/server/presets.ini"
 
 # --- 1. Preflight -----------------------------------------------------------------------------
 [ "$(uname -s)" = "Darwin" ] || die "This setup is for macOS only."
-[ "$(uname -m)" = "arm64" ] || die "nvim-local needs an Apple Silicon Mac (MLX doesn't run on Intel Macs)."
-[ -d "$LOCAL_SRC/config" ] && [ -f "$REQS" ] || die "$LOCAL_SRC is incomplete; is this a full clone of the repo?"
+[ "$(uname -m)" = "arm64" ] || die "nvim-local needs an Apple Silicon Mac (the model runs on its GPU through Metal)."
+[ -d "$LOCAL_SRC/config" ] && [ -f "$PRESETS" ] || die "$LOCAL_SRC is incomplete; is this a full clone of the repo?"
 
 if ! xcode-select -p >/dev/null 2>&1; then
 	xcode-select --install >/dev/null 2>&1 || true
@@ -95,41 +93,12 @@ else
 	fi
 fi
 
-# --- 3. Python venv with mlx-lm ---------------------------------------------------------------
-want_mlx="$(sed -n 's/^mlx-lm==//p' "$REQS")"
-[ -n "$want_mlx" ] || die "No mlx-lm pin found in $REQS."
-have_mlx=""
-if [ -x "$VENV/bin/python" ]; then
-	have_mlx="$("$VENV/bin/python" -I -c 'import mlx_lm; print(mlx_lm.__version__)' 2>/dev/null || true)"
-fi
-
-if [ "$have_mlx" = "$want_mlx" ]; then
-	say "mlx-lm $want_mlx already installed in $VENV"
-elif [ "${SETUP_SKIP_PACKAGES:-0}" = "1" ]; then
-	die "$VENV doesn't have mlx-lm $want_mlx (has: '${have_mlx:-none}') and SETUP_SKIP_PACKAGES=1 skips pip."
-else
-	if [ ! -x "$VENV/bin/python" ]; then
-		py=""
-		for c in "$(brew --prefix)/opt/python@3.12/bin/python3.12" python3.13 python3.12 python3.11 python3; do
-			if command -v "$c" >/dev/null 2>&1 &&
-				"$c" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-				py="$(command -v "$c")"
-				break
-			fi
-		done
-		[ -n "$py" ] || die "No Python >= 3.11 found (it should come from local-ai/Brewfile: brew install python@3.12)."
-		if [ -e "$VENV" ]; then
-			die "$VENV exists but isn't a working venv. Move it aside, then re-run this script."
-		fi
-		say "Creating Python venv at $VENV ($("$py" --version))"
-		mkdir -p "$(dirname "$VENV")"
-		"$py" -m venv "$VENV"
-	fi
-	say "Installing mlx-lm $want_mlx and its pinned dependencies into $VENV"
-	"$VENV/bin/python" -I -m pip install --quiet --disable-pip-version-check -r "$REQS"
-fi
-"$VENV/bin/python" -I -c 'import mlx.core as mx, mlx_lm; mx.eval(mx.array([1.0]) + 1)' ||
-	die "mlx-lm is installed in $VENV but doesn't run on this Mac's GPU (see the error above)."
+# --- 3. llama.cpp -----------------------------------------------------------------------------
+LLAMA_SERVER="$(brew --prefix)/bin/llama-server"
+LLAMA="$(brew --prefix)/bin/llama"
+[ -x "$LLAMA_SERVER" ] && [ -x "$LLAMA" ] || die "llama.cpp isn't installed (it should come from local-ai/Brewfile: brew install llama.cpp)."
+"$LLAMA_SERVER" --version >/dev/null 2>&1 || die "$LLAMA_SERVER is installed but doesn't run (see: $LLAMA_SERVER --version)."
+say "Using llama.cpp $("$LLAMA_SERVER" --version 2>&1 | sed -n 's/^version: //p' | head -1)"
 
 # --- 4. Config: ~/.config/nvim-local ----------------------------------------------------------
 # link <path> <points-to>: create it, re-point one of our symlinks, or replace an identical real
@@ -191,7 +160,7 @@ esac
 case "$REPO_DIR/" in
 "$target_real"/*) die "This repo is inside $TARGET. Clone it somewhere else (e.g. ~/.config/nvim)." ;;
 esac
-mkdir -p "$TARGET/lua/config" "$TARGET/prompts"
+mkdir -p "$TARGET/lua/config" "$TARGET/plugin" "$TARGET/prompts"
 link "$TARGET/init.lua" "$REPO_DIR/init.lua"
 link "$TARGET/lazyvim.json" "$REPO_DIR/lazyvim.json"
 link "$TARGET/.neoconf.json" "$REPO_DIR/.neoconf.json"
@@ -203,6 +172,10 @@ done
 link "$TARGET/lua/config/lazy.lua" "$LOCAL_SRC/config/lua/config/lazy.lua"
 link "$TARGET/lua/config/ide.lua" "$LOCAL_SRC/config/lua/config/ide.lua"
 link "$TARGET/lua/local_ai" "$LOCAL_SRC/config/lua/local_ai"
+# Guardrails for every nvim-local chat: file/shell safety rules in the system prompt, tool output
+# capped (16 KB, 4,000 tokens), invalid UTF-8 scrubbed. plugin/ files load automatically.
+link "$TARGET/lua/config/codecompanion_guardrails.lua" "$LOCAL_SRC/config/lua/config/codecompanion_guardrails.lua"
+link "$TARGET/plugin/codecompanion_guardrails.lua" "$LOCAL_SRC/config/plugin/codecompanion_guardrails.lua"
 
 # lazy-lock.json for nvim-local is derived: the main config's pins plus local-ai/lazy-lock.extra.json.
 # It's regenerated on every run (lazy.nvim also rewrites it), so the two configs stay on the same versions.
@@ -229,6 +202,9 @@ case ":$PATH:" in
 esac
 
 # --- 5. Plugins, language servers, syntax parsers ---------------------------------------------
+if [ "${SETUP_SKIP_PLUGINS:-0}" = "1" ]; then
+	say "Skipping plugins, language servers and parsers (SETUP_SKIP_PLUGINS=1)"
+else
 NVIM="$(brew --prefix)/bin/nvim"
 [ -x "$NVIM" ] || NVIM="$(command -v nvim || true)"
 [ -n "$NVIM" ] && [ -x "$NVIM" ] || die "Neovim not found (it should come from the Brewfile)."
@@ -252,60 +228,61 @@ BOOTSTRAP="$REPO_DIR/scripts/bootstrap.lua" LOCK_SNAPSHOT="$SNAPSHOT" \
 	"$NVIM" --headless "+lua dofile(os.getenv('BOOTSTRAP'))" "+cquit 3" ||
 	die "Some components did not install or verify (see above). Re-running this script usually fixes network hiccups."
 unset NVIM_APPNAME NVIM_IDE
+fi
 
 # --- 6. Models --------------------------------------------------------------------------------
+# Each "hf-repo = <owner>/<repo>:<quant>" in presets.ini (commented-out sections skipped). They go to
+# the Hugging Face cache, which llama-server reads with --offline; the file's name in the cache's
+# blobs/ folder is its SHA-256, which is checked after the download.
+HUB="${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}"
+model_file() { # <owner/repo> <quant>: the cached .gguf for that quant, if any
+	local dir
+	dir="$HUB/models--$(printf '%s' "$1" | sed 's|/|--|g')"
+	[ -d "$dir/snapshots" ] || return 0
+	find "$dir/snapshots" -name '*.gguf' 2>/dev/null | grep -i -- "$2" | grep -v -i mmproj | head -1 || true
+}
 if [ "$DOWNLOAD_MODELS" = "1" ]; then
-	py_hf() { HF_HUB_DISABLE_TELEMETRY=1 "$VENV/bin/python" -I "$@"; }
+	MODELS="$(sed -n 's/^[[:space:]]*hf-repo[[:space:]]*=[[:space:]]*//p' "$PRESETS")"
+	[ -n "$MODELS" ] || die "No hf-repo lines in $PRESETS."
 	missing=""
 	for m in $MODELS; do
-		py_hf -c 'import sys; from huggingface_hub import snapshot_download as s; s(sys.argv[1], local_files_only=True)' "$m" >/dev/null 2>&1 ||
-			missing="$missing $m"
+		[ -n "$(model_file "${m%%:*}" "${m#*:}")" ] || missing="$missing $m"
 	done
-	if [ -n "$missing" ]; then
-		# Ask huggingface_hub where it caches (it honors HF_HUB_CACHE, HF_HOME and XDG_CACHE_HOME).
-		hub="$(py_hf -c 'from huggingface_hub import constants as c; print(c.HF_HUB_CACHE)')"
-		mkdir -p "$hub"
-		free_gb=$(($(df -Pk "$hub" | awk 'NR==2 {print $4}') / 1048576))
+	if [ -n "$missing" ] && [ "${SETUP_SKIP_PACKAGES:-0}" != "1" ]; then
+		mkdir -p "$HUB"
+		free_gb=$(($(df -Pk "$HUB" | awk 'NR==2 {print $4}') / 1048576))
 		[ "$free_gb" -ge "$MODELS_GB" ] || die "Only ${free_gb} GB free for the models (~${MODELS_GB} GB needed). Free some space or use --no-models."
 	fi
 	for m in $MODELS; do
 		say "Model $m"
 		case " $missing " in
-		*" $m "*) need_download=1 ;;
-		*) need_download=0 ;;
-		esac
-		if [ "$need_download" = 0 ]; then
-			echo "  already downloaded; verifying"
-		elif [ "${SETUP_SKIP_PACKAGES:-0}" = "1" ]; then
-			echo "  not downloading (SETUP_SKIP_PACKAGES=1)"
-		else
+		*" $m "*)
+			if [ "${SETUP_SKIP_PACKAGES:-0}" = "1" ]; then
+				echo "  not downloaded, and not downloading (SETUP_SKIP_PACKAGES=1)"
+				continue
+			fi
 			ok=0
 			for try in 1 2 3; do
-				# Plain HTTPS (resumable): the Xet transfer protocol has stalled on slow links.
-				if HF_HUB_DISABLE_XET=1 HF_HUB_DISABLE_TELEMETRY=1 "$VENV/bin/hf" download "$m" >/dev/null; then
+				if HF_HUB_DISABLE_TELEMETRY=1 "$LLAMA" download -hf "$m" --no-mmproj >/dev/null; then
 					ok=1
 					break
 				fi
 				echo "  download interrupted, retrying ($try/3)..."
 			done
 			[ "$ok" = 1 ] || die "Couldn't download $m. Re-run this script to resume."
-		fi
-		# Verify the weights: each file's name in the cache's blobs/ folder is its SHA-256.
-		snap="$(py_hf -c 'import sys; from huggingface_hub import snapshot_download as s; print(s(sys.argv[1], local_files_only=True))' "$m" 2>/dev/null)" ||
-			die "$m isn't in the Hugging Face cache."
-		for f in "$snap"/*.safetensors; do
-			[ -e "$f" ] || die "No weight files (*.safetensors) in $snap. Delete $(dirname "$(dirname "$snap")") and re-run."
-			want="$(basename "$(readlink "$f" || true)")"
-			case "$want" in
-			[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) [ "${#want}" -eq 64 ] || want="" ;;
-			*) want="" ;;
-			esac
-			[ -n "$want" ] || die "Can't verify $f (not a standard Hugging Face cache entry)."
-			got="$(shasum -a 256 "$f" | cut -c1-64)"
-			if [ "$got" != "$want" ]; then
-				die "Checksum mismatch for $f. Delete $(dirname "$(dirname "$snap")") and re-run this script."
-			fi
-		done
+			;;
+		*) echo "  already downloaded; verifying" ;;
+		esac
+		f="$(model_file "${m%%:*}" "${m#*:}")"
+		[ -n "$f" ] || die "$m isn't in the Hugging Face cache ($HUB) after the download."
+		want="$(basename "$(readlink "$f" || true)")"
+		case "$want" in
+		[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) [ "${#want}" -eq 64 ] || want="" ;;
+		*) want="" ;;
+		esac
+		[ -n "$want" ] || die "Can't verify $f (not a standard Hugging Face cache entry)."
+		got="$(shasum -a 256 "$f" | cut -c1-64)"
+		[ "$got" = "$want" ] || die "Checksum mismatch for $f. Delete it and re-run this script."
 		echo "  verified"
 	done
 else

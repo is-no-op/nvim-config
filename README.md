@@ -7,9 +7,8 @@ Two ways to run it, installable separately or together:
 
 - **`nvim`**: the chat pane is Claude Code (needs a Claude account).
 - **`nvim-local`**: same layout and keys, but the chat pane talks to a model running on your Mac
-  (MLX, Apple Silicon only; Ministral 3 8B by default for speed, Gemma 4 12B when you want stronger
-  answers). No account
-  or tokens; works offline. See [nvim-local](#nvim-local).
+  (llama.cpp's `llama-server` with Ministral 3 14B, Apple Silicon only). No account or tokens;
+  works offline. See [nvim-local](#nvim-local).
 
 Keys and commands: [docs/cheatsheet.md](docs/cheatsheet.md) (`docs/cheatsheet-view.sh` renders it in a browser).
 
@@ -29,7 +28,7 @@ claude /login                   # if this machine isn't signed in yet (nvim only
 | `setup.sh` / `setup.sh --main` | `nvim` (Claude chat) |
 | `setup.sh --local` | `nvim-local` only (runs `setup-local.sh`) |
 | `setup.sh --both` | both |
-| add `--no-models` | with `--local`/`--both`: skip the ~12 GB model download (re-run later to fetch) |
+| add `--no-models` | with `--local`/`--both`: skip the ~9 GB model download (re-run later to fetch) |
 
 `setup.sh` (main) is safe to re-run. It:
 
@@ -61,48 +60,94 @@ Opt out of the layout for one launch: `NVIM_IDE=0 nvim file`. Restore it: `<lead
 `setup-local.sh` (also run by `setup.sh --local` / `--both`) is safe to re-run. It:
 
 1. checks for an Apple Silicon Mac, Xcode Command Line Tools and Homebrew;
-2. installs the `Brewfile` tools plus `local-ai/Brewfile` (Python 3.12);
-3. creates a Python venv at `~/.local/share/mlx-lm/venv` with mlx-lm, pinned in
-   `local-ai/server/requirements.txt`;
-4. builds `~/.config/nvim-local` (Neovim's config for `NVIM_APPNAME=nvim-local`) out of symlinks into this
+2. installs the `Brewfile` tools plus `local-ai/Brewfile` (llama.cpp, which provides `llama-server`
+   and `llama`);
+3. builds `~/.config/nvim-local` (Neovim's config for `NVIM_APPNAME=nvim-local`) out of symlinks into this
    repo, so both commands share plugins, keys and layout and `git pull` updates both. Its own
    `lazy-lock.json` is generated from the main one plus `local-ai/lazy-lock.extra.json`, and its
    `prompts/` folder is yours (personal chat prompts, not tracked here). It stops rather than
    overwrite a file you changed;
-5. links the `nvim-local` launcher into `~/.local/bin`;
-6. installs and verifies plugins, language servers and parsers (same checks as the main setup);
-7. downloads the models (~12 GB, resumable) and verifies their checksums, unless `--no-models`.
+4. links the `nvim-local` launcher into `~/.local/bin`;
+5. installs and verifies plugins, language servers and parsers (same checks as the main setup);
+6. downloads each model listed in `local-ai/server/presets.ini` into the Hugging Face cache with
+   `llama download` (~9 GB, retried on failure) and checks its sha256, unless `--no-models`.
 
-How it runs: the first `nvim-local` window starts a model server on `127.0.0.1:8484` (offline:
-it only uses downloaded models) with Ministral preloaded; the last window to close stops it.
-Hot-swap models any time with `<leader>am`, `:LocalModel gemma` / `:LocalModel ministral`, or `ga`
-inside a chat: open chats and new ones switch, and the new model starts loading in the background
-right away (a few seconds). Only one model is in memory at a time. Server log:
-`~/.local/state/nvim-local/server.log`.
+How it runs: the first `nvim-local` window starts `llama-server` on `127.0.0.1:8484` in router mode
+(offline: it only loads models already in the cache) with Ministral 3 14B preloaded; the last window
+to close stops it. The server's settings (16k context, quantised KV cache, sampling) are in
+`local-ai/server/presets.ini`. Server log: `~/.local/state/nvim-local/server.log`.
 
-Overrides: `NVIM_LOCAL_PORT` (default 8484) and `NVIM_LOCAL_VENV` are read by the launcher each time
-it runs, so export them in your shell profile, not just for `setup-local.sh`. Windows using different
-ports each run their own server, which means memory for two models at once.
+Overrides, read by the launcher each time it runs (so export them in your shell profile):
+`NVIM_LOCAL_PORT` (default 8484) and `NVIM_LOCAL_LLAMA_SERVER` (path to `llama-server`). Windows
+using different ports each run their own server, which means memory for two models at once.
 
-Measured on an M3 Pro with 18 GB: Gemma 4 12B ~18 tokens/s using ~7–8 GB; Ministral 3 8B ~27 tokens/s
-using ~5.5 GB. With a browser and other apps open, expect some swapping while a model is loaded.
+Measured on an M3 Pro with 18 GB: Ministral 3 14B (UD-Q4_K_XL, an ~8 GB file) writes ~14 tokens/s.
+With a browser and other apps open, expect some swapping while it is loaded. Gemma 4 12B has a
+preset in `presets.ini` that is commented out; uncomment it (and re-run `setup-local.sh` to download
+it) to make it available to `<leader>am` / `:LocalModel gemma`. Only one model is in memory at a time.
 
-**Agent mode.** Every nvim-local chat starts with CodeCompanion's `agent` tools: the model can read
-and search files and check diagnostics on its own, and can edit, create or delete files and run
-commands after you approve each step in the chat (`g2` accept, `g1` always accept in this chat,
-`g3` reject, `gv` view). The tools are listed in the `> Context:` block at the top of the Message
-box; deleting that block turns them off for that chat.
+**Tools.** Chats start read-only: the model can read and search files, see the changed files and
+diagnostics, and update the plan files in `.ai/` without asking. Type `@{agent}` in a chat (or use
+`/implement`) when you want it to edit, create or delete files and run commands; each of those waits
+for your approval in the chat (`g2` accept, `g1` always accept in this chat, `g3` reject, `gv` view).
 
-What to expect (tested on this Mac with small real tasks): both models reliably handle one-step
-work such as looking something up, making a requested edit and verifying it, or fixing a single
-failing test. Neither could fix a problem that needed reading a spec and correcting two interacting
-bugs (0/5 each; Ministral once emptied the file it was editing, which the approval prompt would have
-caught). Turning on Gemma's thinking mode made it slower (~7 min per task) without helping. For
-multi-step debugging and architecture work, use `nvim` with Claude.
+**Workflow commands.** Each one opens a fresh chat (`:CodeCompanion /<name> [text]`, or pick it from
+`<leader>ap`):
+
+| Command | Does |
+|---|---|
+| `/ask-matt` | recommends the single next command from the plan, git state and `.ai/` files |
+| `/grill` | asks one question at a time to pin down a feature; the agreed answers are saved to `.ai/grill/` |
+| `/to-spec` | writes one spec (behaviour, test seams, out of scope) to `.ai/specs/` |
+| `/to-tickets` | proposes small tickets from a spec and writes them to `.ai/tickets/` only after you approve; they are added to the plan |
+| `/implement` | builds one ticket or plan step test-first, with the edit and command tools |
+| `/review` (`<leader>ar`) | reviews the diff in two separate passes (your standards, the spec) and saves the findings to `.ai/reviews/` |
+| `/retro` | ranks tooling improvements from this branch's work; saved to `.ai/retros/` |
+
+**Plan and Context Guard.** Each branch has a plan in `.ai/plans/<branch>.md` (goal, decisions,
+checklist, current status), attached to new chats automatically and shown in the chat's title bar
+(`<leader>aP` opens it, `<leader>ak` marks a step done). A step is only marked `[x]` with evidence (in a project with tests:
+the tests passing after the last edit). Because the model has a 16k context, Context Guard watches
+each chat's size: when a step is finished past ~8k tokens, or at 12k in any case, it has the model
+write a short handoff into the plan and continues in a fresh chat (`<leader>ah` does it by hand); it
+warns at 10k. If you
+put a test command in `.ai/test-command`, it runs before each handoff so the plan records real
+results.
+
+What to expect: the model handles one-step work reliably (look something up, make a requested edit
+and verify it, fix one failing test). In automated runs of the whole workflow on a small practice
+project, the code-side steps (saved files, plan updates, approvals, context limits) held every time,
+but the model's own code and tests were right in about 7–10 of 13 checks. Review what it writes;
+for multi-step debugging and architecture work, use `nvim` with Claude.
+
+**Project files (`.ai/`).** nvim-local keeps its working files in a `.ai/` folder at the project
+root. What to commit:
+
+| Path | What it is | Git |
+|---|---|---|
+| `.ai/glossary.md`, `.ai/adrs/`, `.ai/specs/` | domain terms, decisions, specs: lasting project knowledge | commit |
+| `.ai/standards.md` | your review standards for `/review` (optional) | commit |
+| `.ai/plans/`, `.ai/grill/`, `.ai/reviews/`, `.ai/retros/` | per-branch working state, rewritten by code | ignore |
+| `.ai/tickets/` | per-branch work items, listed in the plan | ignore (commit if you want ticket history) |
+| `.ai/test-command` | the test command nvim-local runs at every handoff | ignore: it runs on your machine without asking, so don't take one from someone else's repo |
+
+```gitignore
+# nvim-local working state
+.ai/plans/
+.ai/grill/
+.ai/reviews/
+.ai/retros/
+.ai/test-command
+# remove the next line to keep ticket history in git
+.ai/tickets/
+```
 
 | File | Purpose |
 |---|---|
-| `local-ai/bin/nvim-local` | launcher: starts/stops the model server, runs `nvim` with `NVIM_APPNAME=nvim-local` |
-| `local-ai/server/` | server launcher (caps MLX's cache so switching models frees memory) and pinned requirements |
-| `local-ai/config/lua/local_ai/codecompanion.lua` | chat pane: models, sampling, keys; turns off the Claude plugins |
+| `local-ai/bin/nvim-local` | launcher: starts/stops `llama-server`, runs `nvim` with `NVIM_APPNAME=nvim-local` |
+| `local-ai/server/presets.ini` | the models and server settings (context size, KV cache, sampling) |
+| `local-ai/config/lua/local_ai/codecompanion.lua` | chat pane: models, tools, keys, commands; turns off the Claude plugins |
+| `local-ai/config/lua/local_ai/lib/` | the plan store, Context Guard, workflow commands and `/review` |
+| `local-ai/config/{plugin,lua/config}/codecompanion_guardrails.lua` | safety rules and output caps for the chat's file and shell tools |
 | `local-ai/config/lua/config/{lazy,ide}.lua` | load the main config with the local chat pane swapped in |
+| `local-ai/tests/run.sh` | tests: fast suite (no model); `--live`, `--session` and `--workflow` use the real model |
