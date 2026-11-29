@@ -1,0 +1,99 @@
+#!/bin/bash
+# Tests for nvim-local's plan store and Context Guard. bash 3.2 compatible.
+#
+#   local-ai/tests/run.sh          startup, plan_store, handoff-request, skills and review tests (no model; a
+#                                  fake server stands in for llama-server; ~40 s)
+#   local-ai/tests/run.sh --live   also the live handoff tests and the skills' token budgets against the
+#                                  running llama-server
+#                                  (start nvim-local first; ~10-15 min; uses NVIM_LOCAL_PORT, default 8484)
+#   local-ai/tests/run.sh --workflow  Phase 3.1: one small feature through every workflow command
+#                                  (/ask-matt ... /retro) on a fresh practice project; ~30-60 min
+#   local-ai/tests/run.sh --session  the full real-session smoke test (manual-smoke.md, automated):
+#                                  a fresh practice project worked through by the model at the default
+#                                  thresholds; ~60-120 min; the project and smoke-results.md are kept
+#
+# Each spec runs in its own throwaway git repo (branch feat/foo), deleted afterwards.
+# Exit status is non-zero if any spec fails. Live MODEL checks are reported but never fail the run.
+set -u
+HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
+LIVE=0
+SESSION=0
+WORKFLOW=0
+case "${1:-}" in
+--live) LIVE=1 ;;
+--session) SESSION=1 ;;
+--workflow) WORKFLOW=1 ;;
+"") ;;
+*) echo "usage: $0 [--live|--session|--workflow]" >&2; exit 2 ;;
+esac
+
+run_spec() { # $1 = spec file, $2 = time limit in seconds
+  local repo status
+  repo="$(mktemp -d "${TMPDIR:-/tmp}/nvim-local-test.XXXXXX")" || return 1
+  (
+    cd "$repo" &&
+      git init -q &&
+      git -c user.email=test@example.invalid -c user.name=test commit --allow-empty -qm init &&
+      git checkout -q -b feat/foo
+  ) || { rm -rf "$repo"; return 1; }
+  # perl alarm = portable timeout on macOS (no coreutils `timeout`).
+  (cd "$repo" && perl -e 'alarm shift; exec @ARGV' "$2" \
+    env NVIM_APPNAME=nvim-local nvim --headless "+luafile $HERE/$1" 2>&1) |
+    grep -E '^(ok|FAIL|RESULT|info)'
+  status=${PIPESTATUS[0]}
+  rm -rf "$repo"
+  [ "$status" -eq 0 ] || echo "  -> $1 exited with status $status"
+  return "$status"
+}
+
+failed=0
+run_spec startup_spec.lua 60 || failed=1
+run_spec plan_store_spec.lua 60 || failed=1
+run_spec handoff_request_spec.lua 90 || failed=1
+run_spec skills_spec.lua 90 || failed=1
+run_spec review_spec.lua 90 || failed=1
+if [ "$LIVE" -eq 1 ]; then
+  port="${NVIM_LOCAL_PORT:-8484}"
+  if ! curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    echo "SKIP handoff_live_spec: no llama-server on port $port (start nvim-local first)"
+    failed=1
+  else
+    run_spec handoff_live_spec.lua 1800 || failed=1
+    run_spec budget_live_spec.lua 1500 || failed=1
+  fi
+fi
+if [ "$SESSION" -eq 1 ]; then
+  port="${NVIM_LOCAL_PORT:-8484}"
+  if ! curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    echo "SKIP smoke_session_spec: no llama-server on port $port (start nvim-local first)"
+    failed=1
+  else
+    proj="$(mktemp -d "${TMPDIR:-/tmp}/nvim-local-session.XXXXXX")/nvim-local-smoke"
+    "$HERE/make-smoke-repo.sh" "$proj" >/dev/null || { echo "could not create the practice project"; exit 1; }
+    (cd "$proj" && perl -e 'alarm shift; exec @ARGV' 7200 \
+      env NVIM_APPNAME=nvim-local nvim --headless "+luafile $HERE/smoke_session_spec.lua" 2>&1) |
+      grep --line-buffered -E '^(ok|FAIL|SKIP|info|RESULT)'
+    status=${PIPESTATUS[0]}
+    [ "$status" -eq 0 ] || { echo "  -> smoke_session_spec.lua exited with status $status"; failed=1; }
+    "$HERE/collect-smoke.sh" "$proj"
+    echo "Practice project kept for review: $proj"
+  fi
+fi
+if [ "$WORKFLOW" -eq 1 ]; then
+  port="${NVIM_LOCAL_PORT:-8484}"
+  if ! curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    echo "SKIP workflow_live_spec: no llama-server on port $port (start nvim-local first)"
+    failed=1
+  else
+    proj="$(mktemp -d "${TMPDIR:-/tmp}/nvim-local-workflow.XXXXXX")/nvim-local-smoke"
+    "$HERE/make-smoke-repo.sh" "$proj" >/dev/null || { echo "could not create the practice project"; exit 1; }
+    (cd "$proj" && perl -e 'alarm shift; exec @ARGV' 7200 \
+      env NVIM_APPNAME=nvim-local nvim --headless "+luafile $HERE/workflow_live_spec.lua" 2>&1) |
+      grep --line-buffered -E '^(ok|FAIL|SKIP|info|RESULT)'
+    status=${PIPESTATUS[0]}
+    [ "$status" -eq 0 ] || { echo "  -> workflow_live_spec.lua exited with status $status"; failed=1; }
+    echo "Practice project kept for review: $proj"
+  fi
+fi
+[ "$failed" -eq 0 ] && echo "ALL PASSED" || echo "SOME TESTS FAILED"
+exit "$failed"

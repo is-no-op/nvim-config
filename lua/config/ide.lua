@@ -9,6 +9,12 @@ local M = {}
 
 M.terminal_height = 0.25 -- fraction of the editor column
 
+-- `open <file>` typed in the bottom terminal opens the file in the editor pane: the terminal gets
+-- this repo's terminal-bin/ first on its PATH (see terminal-bin/open, M.open_files below).
+-- Found from this file's real path, so nvim-local (which dofile()s this file) finds it too.
+local src = debug.getinfo(1, "S").source:sub(2)
+M.terminal_bin = vim.fn.fnamemodify(vim.uv.fs_realpath(src) or src, ":h:h:h") .. "/terminal-bin"
+
 local function is_side_or_special(win)
   local cfg = vim.api.nvim_win_get_config(win)
   if cfg.relative ~= "" then
@@ -33,11 +39,20 @@ function M.main_win()
   return best
 end
 
+-- Built once per session: Snacks identifies a terminal by its cmd/cwd/env, so env must not change
+-- later (e.g. when Mason prepends its bin dir to PATH) or <c-/> would spawn a second terminal.
+local term_env
+local function terminal_env()
+  term_env = term_env or { PATH = M.terminal_bin .. ":" .. (vim.env.PATH or "") }
+  return term_env
+end
+
 local function term_opts(enter)
   return {
     -- One terminal at the workspace root (like VS Code). LazyVim.root() would change per file
     -- once an LSP attaches (e.g. terraform-ls roots at the module dir) and spawn extra terminals.
     cwd = vim.fn.getcwd(-1, -1),
+    env = terminal_env(),
     count = 1,
     win = {
       position = "bottom",
@@ -78,6 +93,35 @@ function M.terminal_show()
     term.opts.win = M.main_win()
     term:show()
   end
+end
+
+--- Open files in the editor pane and focus it. Called over RPC by `open <file>` in the bottom
+--- terminal (terminal-bin/open -> scripts/open-in-editor.lua). The first file is shown in the
+--- editor window; any others are added to the buffer list, like `nvim a b c`.
+---@param paths string[] absolute paths
+---@return integer opened
+function M.open_files(paths)
+  if type(paths) ~= "table" or #paths == 0 then
+    error("open_files: expected a list of absolute paths", 0)
+  end
+  for _, path in ipairs(paths) do
+    if type(path) ~= "string" or path:sub(1, 1) ~= "/" then
+      error("open_files: not an absolute path: " .. vim.inspect(path), 0)
+    end
+  end
+  local first = vim.fn.fnameescape(paths[1])
+  local win = M.main_win()
+  if win then
+    vim.api.nvim_set_current_win(win)
+    vim.cmd("edit " .. first)
+  else
+    -- every editor window was closed: open one above the current (terminal) window
+    vim.cmd("aboveleft split " .. first)
+  end
+  for i = 2, #paths do
+    vim.cmd("badd " .. vim.fn.fnameescape(paths[i]))
+  end
+  return #paths
 end
 
 local function chat_visible()

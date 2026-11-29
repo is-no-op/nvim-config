@@ -4,9 +4,9 @@
 #   git clone <this repo> ~/.config/nvim && ~/.config/nvim/setup.sh [--main | --local | --both] [--no-models]
 #
 #   --main   (default) `nvim`: the IDE layout with the Claude Code chat pane
-#   --local  `nvim-local`: the same layout with a local model (MLX, Apple Silicon) -> setup-local.sh
+#   --local  `nvim-local`: the same layout with a local model (llama.cpp, Apple Silicon) -> setup-local.sh
 #   --both   both of the above
-#   --no-models  with --local/--both: skip the ~12 GB model download
+#   --no-models  with --local/--both: skip the ~9 GB model download
 #
 # Cloning somewhere else also works: the script symlinks ~/.config/nvim to the clone.
 # It never overwrites or deletes an existing config.
@@ -54,7 +54,7 @@ esac
 TARGET="${XDG_CONFIG_HOME:-$HOME/.config}/nvim"
 
 if [ "$MODE" != main ] && [ "$(uname -m)" != arm64 ]; then
-	die "nvim-local (--$MODE) needs an Apple Silicon Mac (MLX doesn't run on Intel Macs). Use --main here."
+	die "nvim-local (--$MODE) needs an Apple Silicon Mac (the model runs on its GPU through Metal). Use --main here."
 fi
 if [ "$MODE" = local ]; then
 	# shellcheck disable=SC2086 # LOCAL_OPTS is empty or a single flag

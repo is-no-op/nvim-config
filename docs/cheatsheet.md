@@ -133,6 +133,7 @@ Opens automatically: **neo-tree** left · **editor** center · **terminal** bott
 | `<leader>al` | Restore the layout (reopens any pane you closed) |
 | `C-/` | Terminal: focus → hide → show again (always at the workspace root) |
 | `Esc Esc` (in terminal) | Terminal → Normal mode (scroll, copy); `i` to type again |
+| `open file …` (in terminal) | Opens text files (or new ones) in the editor pane. `open .`, URLs, images/PDFs and `open -a …` still go to macOS |
 | `<leader>e` / `<leader>E` | Toggle tree (project root / cwd) |
 | `C-h` / `C-l` | Hop between tree, editor, Claude |
 
@@ -211,7 +212,7 @@ For anything the chat can't do (some CLI-only commands/features):
 
 ## 8. nvim-local (local model, no Claude)
 
-`nvim-local` opens the same layout and keys, but the right pane is a **CodeCompanion** chat backed by a model running on your Mac (MLX). No account, no tokens, works offline. Set up with `setup.sh --local` (see the README).
+`nvim-local` opens the same layout and keys, but the right pane is a **CodeCompanion** chat backed by a model running on your Mac (llama.cpp's `llama-server`, Ministral 3 14B). No account, no tokens, works offline. Set up with `setup.sh --local` (see the README).
 
 | Key / command | Does |
 |---|---|
@@ -219,24 +220,32 @@ For anything the chat can't do (some CLI-only commands/features):
 | `<leader>ac` / `<leader>af` | Toggle / focus the chat |
 | `<leader>an` | New chat |
 | `<leader>aa` (Visual) | Add the selection to the chat |
-| `<leader>am` | **Hot-swap model** (picker; works with or without a chat open) |
-| `:LocalModel gemma` / `:LocalModel ministral` | Switch directly |
-| `<leader>ap` | Actions & prompt library |
+| `<leader>am` / `:LocalModel` | Switch model (only models with a section in `local-ai/server/presets.ini`) |
+| `<leader>ap` | Actions & prompt library (includes the workflow commands) |
 | `<leader>ai` | Inline prompt (`:CodeCompanion …`) |
+| `<leader>aP` / `<leader>ak` | Open the branch's plan / mark a plan step done |
+| `<leader>ah` | Write a handoff into the plan and continue in a fresh chat |
+| `<leader>ar` | Review the diff (`/review`) |
 
-**The chat pane:** replies on top (title bar shows the model), a **Message** box at the bottom. Type there, then `C-s` (or `Enter` in Normal mode) to send · `q` stop the reply · `gr` regenerate · `ga` change model · `gx` clear chat · `C-c` close · `?` all keys.
+**The chat pane:** replies on top (title bar shows the model, plan progress and token count), a **Message** box at the bottom. Type there, then `C-s` (or `Enter` in Normal mode) to send · `q` stop the reply · `gr` regenerate · `ga` change model · `gx` clear chat · `C-c` close · `?` all keys.
 `/` opens slash commands (`/file`, `/buffer`, … plus your own prompts from `~/.config/nvim-local/prompts/`).
 
-**Models**
-| Model | Memory | Speed (M3 Pro) | Use for |
-|---|---|---|---|
-| Ministral 3 8B (default) | ~5.5 GB | ~27 tokens/s | Quick questions, everyday coding help; lighter on memory |
-| Gemma 4 12B | ~7–8 GB | ~18 tokens/s | Harder coding/troubleshooting; noticeably better answers |
+**Model:** Ministral 3 14B (UD-Q4_K_XL, ~8 GB file, ~14 tokens/s on an M3 Pro, 16k context). Gemma 4 12B's preset is commented out in `presets.ini`; uncomment it and re-run `setup-local.sh` to add it. Only one model is in memory at a time.
+- `CLAUDE.md` / `AGENTS.md` files are **not** auto-attached (slow for a local model); add files with `/file`. The branch's plan (`.ai/plans/<branch>.md`) is attached automatically.
 
-- A switch applies to open and new chats and starts loading right away (a notification says when it's ready, usually 5–15 s). Each reply's header shows which model wrote it, e.g. `Local (ministral)`. Only one model is in memory at a time.
-- `CLAUDE.md` / `AGENTS.md` files are **not** auto-attached (slow for a local model); add files with `/file`.
+**Workflow commands** (each opens a fresh chat: `:CodeCompanion /<name> [text]`):
 
-**Agent mode** (on in every chat): the model reads and searches files on its own; edits, new/deleted files and commands wait for your OK in the chat:
+| Command | Does |
+|---|---|
+| `/ask-matt` | Recommend the next command |
+| `/grill` | Pin down a feature, one question at a time |
+| `/to-spec` | Write a spec to `.ai/specs/` |
+| `/to-tickets` | Split a spec into tickets (written only after you approve) |
+| `/implement .ai/tickets/<file>` | Build one ticket test-first (edit and command tools on) |
+| `/review` | Two-pass review of the diff → `.ai/reviews/` |
+| `/retro` | Rank tooling improvements → `.ai/retros/` |
+
+**Tools:** chats start read-only (read/search files, changed files, diagnostics, plan updates). Type `@{agent}` in a chat (or use `/implement`) for edits, new/deleted files and commands; each waits for your OK:
 
 | Key (in the chat) | Does |
 |---|---|
@@ -245,6 +254,6 @@ For anything the chat can't do (some CLI-only commands/features):
 | `g3` / `g4` | Reject / cancel |
 | `gv` | View the proposed change in full |
 
-The `> Context:` block at the top of the Message box lists the agent tools: type below it; deleting it turns agent mode off for that chat. Good for small, well-defined tasks (look something up, make an edit and check it, fix one failing test); use `nvim` with Claude for multi-step debugging.
+**Context Guard:** past ~8k tokens after a finished step, or at 12k in any case, the model writes a handoff into the plan and the chat continues in a fresh one (warning at 10k). Good for small, well-defined tasks; use `nvim` with Claude for multi-step debugging.
 - Server log: `~/.local/state/nvim-local/server.log`. Local models are much weaker than Claude — double-check anything important.
 
