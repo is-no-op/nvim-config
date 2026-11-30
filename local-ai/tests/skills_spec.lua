@@ -126,10 +126,12 @@ local ok, err = xpcall(function()
   lib = require('codecompanion.config').prompt_library
   by_alias = {}
   for _, p in pairs(lib) do if type(p) == 'table' and p.opts and p.opts.alias then by_alias[p.opts.alias] = p end end
-  for _, a in ipairs({ 'grill', 'to-spec', 'to-tickets', 'retro' }) do
+  for _, a in ipairs({ 'grill', 'to-spec', 'to-tickets' }) do
     check('/' .. a .. ' registered', by_alias[a] ~= nil)
     check('/' .. a .. ' adds no tools (read-only + update_plan)', by_alias[a] and by_alias[a].tools == nil)
   end
+  -- 4.5: /retro gets its evidence in the message and code saves its reply: no tools at all.
+  check('/retro registered with no tools', by_alias.retro ~= nil and by_alias.retro.tools == 'none', by_alias.retro and by_alias.retro.tools)
   r = run_skill('CodeCompanion /grill the export format')
   for _, t in ipairs(WRITE) do check('/grill does NOT send ' .. t, not r.tools[t]) end
   check('/grill: next ADR number from code', r.last:find('Next ADR number: 001', 1, true) ~= nil, r.last)
@@ -143,6 +145,27 @@ local ok, err = xpcall(function()
   local tcmd = ps.tool_def().cmds[1]
   local sres = tcmd({ chat = { bufnr = spec_chat.bufnr, messages = { { role = 'user', content = 'write it' } } } }, { mode = 'check_step', step_match = '2', active_step = '2 x' })
   check('/to-spec: plan edits refused (seen live: it kept marking steps)', sres.status == 'error' and sres.data:find("doesn't change the plan", 1, true), sres)
+  -- Seen live (4.3 runs): the spec sent to the plan (no path) is saved as the spec file.
+  local plan_before = rd(ps.get_plan_info().plan_path)
+  local rres = tcmd({ chat = { bufnr = spec_chat.bufnr, messages = { { role = 'user', content = 'write it' } } } },
+    { mode = 'replace', content = '# Spec: Reorder Report\n\n## Problem\nx\n\n## Behaviour\n1. y\n' })
+  check('/to-spec: a spec sent to the plan is saved as the spec file', rres.status == 'success' and (rd(root .. '/.ai/specs/reorder-report.md') or ''):find('^# Spec: Reorder Report') ~= nil, rres)
+  check('/to-spec: ... and the plan is left alone (or created from the spec), never overwritten with it', not (rd(ps.get_plan_info().plan_path) or ''):find('^# Spec:'), rd(ps.get_plan_info().plan_path))
+  check('/to-spec: the tool result says where it went', rres.data and tostring(rres.data):find('saved as the spec file .ai/specs/reorder-report.md', 1, true), rres)
+  local pres = tcmd({ chat = { bufnr = spec_chat.bufnr, messages = { { role = 'user', content = 'write it' } } } }, { mode = 'replace', content = '# Plan: something\n\n## Goal\nx\n' })
+  check('/to-spec: a plan (not a spec) sent to the plan is still refused', pres.status == 'error' and pres.data:find("doesn't change the plan", 1, true), pres)
+  os.remove(root .. '/.ai/specs/reorder-report.md')
+  if plan_before then local f = io.open(ps.get_plan_info().plan_path, 'w'); f:write(plan_before); f:close() end
+  ps._reset_spec_written(spec_chat.bufnr)
+  -- The failure cap: past 3 failures a call that works still goes through; a failing one gets the cap note.
+  local cap_chat = { chat = { bufnr = spec_chat.bufnr, messages = { { role = 'user', content = 'cap test' } } } }
+  for _ = 1, 3 do tcmd(cap_chat, { mode = 'replace', content = '# Plan: no\n' }) end
+  local cfail = tcmd(cap_chat, { mode = 'replace', content = '# Plan: no\n' })
+  check('failure cap: a fourth failing call gets the stop note', cfail.status == 'error' and cfail.data:find('times in a row', 1, true) ~= nil, cfail.data)
+  local cok = tcmd(cap_chat, { path = '.ai/specs/cap-test.md', mode = 'replace', content = '# Spec: Cap test\n\n## Behaviour\n1. x\n' })
+  check('failure cap: a correct call after the cap is run (seen live: refused unrun)', cok.status == 'success' and rd(root .. '/.ai/specs/cap-test.md') ~= nil, cok)
+  os.remove(root .. '/.ai/specs/cap-test.md')
+  ps._reset_spec_written(spec_chat.bufnr)
   -- The model printed the spec instead of writing it: code saves it when the turn ends.
   table.insert(spec_chat.messages, { role = 'llm', content = 'Here it is:\n\n# Spec: Greet CLI name flag\n\n## Problem\nx\n\n## Behaviour\n1. y\n```' })
   local saved = ps.save_spec_from_reply(spec_chat)
@@ -161,6 +184,7 @@ local ok, err = xpcall(function()
   local retro_path = '.ai/retros/' .. os.date('%Y-%m-%d') .. '-feat-foo.md'
   check('/retro: dated path under .ai/retros/', r.last:find('Code saves your reply to: ' .. retro_path, 1, true) ~= nil, r.last)
   check('/retro: evidence gathered by code (plan checklist and handoff)', r.last:find('Evidence:', 1, true) and r.last:find('- **Latest Handoff:** Done: greet()', 1, true), r.last)
+  check('/retro: its request carries no tools (4.5)', vim.tbl_count(r.tools) == 0, vim.tbl_keys(r.tools))
   local retro_chat = cc.last_chat()
   check('/retro chat is marked', ps.skill_chat(retro_chat.bufnr) == 'retro')
   table.insert(retro_chat.messages, { role = 'llm', content = '# Retro\n\n1. Add a CSV round-trip test (S): the review found unescaped quotes.\n2. Lint for unused imports (S).' })
@@ -274,13 +298,65 @@ local ok, err = xpcall(function()
   check('proposal title without markup', parsed[1] and parsed[1].title:find('^Implement reorder quantity logic') ~= nil, parsed[1])
   local function gate_msgs(user) return { bufnr = gate.bufnr, messages = { { role = 'user', content = ps.SKILL_PROMPT_PREFIX .. '\nspec' }, { role = 'llm', content = LIVE_LIST }, { role = 'user', content = user } } } end
   check('no tickets written on a revision request', #ps.write_approved_tickets(gate_msgs('Change 031 to include a total.')) == 0)
+  -- 4.5: code numbers the tickets from the next free number (the list said 030, 031).
+  local nxt = ps.next_number('tickets')
+  local nxt2 = string.format('%03d', tonumber(nxt) + 1)
   local wrote = ps.write_approved_tickets(gate_msgs('Looks good, write them.'))
-  check('approved tickets written by code', #wrote == 2 and (rd(root .. '/.ai/tickets/031-render-reorder.md') or ''):find('depends_on: %[030%]') ~= nil, wrote)
-  check('approved ticket has its acceptance test', (rd(root .. '/.ai/tickets/030-reorder-calc.md') or ''):find('test_reorder_calc', 1, true) ~= nil)
-  check('approved tickets added to the plan', (rd(root .. '/.ai/plans/feat-foo.md') or ''):find('031-render-reorder', 1, true) ~= nil)
+  local w1, w2 = '.ai/tickets/' .. nxt .. '-reorder-calc.md', '.ai/tickets/' .. nxt2 .. '-render-reorder.md'
+  check('approved tickets written by code, numbered by code', vim.deep_equal(wrote, { w1, w2 }), { wrote, nxt })
+  check('the proposed numbers are not used', vim.fn.filereadable(root .. '/.ai/tickets/030-reorder-calc.md') == 0)
+  check('depends_on follows the new numbers', (rd(root .. '/' .. w2) or ''):find('depends_on: [' .. nxt .. ']', 1, true) ~= nil, rd(root .. '/' .. w2))
+  check('the ticket heading has the new number', (rd(root .. '/' .. w1) or ''):find('^# ' .. nxt .. ': Implement reorder quantity logic') ~= nil, rd(root .. '/' .. w1))
+  check('approved ticket has its acceptance test', (rd(root .. '/' .. w1) or ''):find('test_reorder_calc', 1, true) ~= nil)
+  check('approved tickets added to the plan under the new numbers', (rd(root .. '/.ai/plans/feat-foo.md') or ''):find(nxt2 .. '-render-reorder', 1, true) ~= nil)
   check('written once per approval', #ps.write_approved_tickets(gate_msgs('Looks good, write them.')) == 0)
+  check('a second approval of the same list writes no duplicates', #ps.write_approved_tickets(gate_msgs('Approved.')) == 0
+    and vim.fn.filereadable(root .. '/.ai/tickets/' .. string.format('%03d', tonumber(nxt) + 2) .. '-reorder-calc.md') == 0)
+  local rn = cmd({ chat = gate_msgs('Looks good, write them.') }, { mode = 'replace', path = '.ai/tickets/030-reorder-calc.md', content = '# 030: x\n' })
+  check("the model's own number points at the file code wrote", rn.status == 'success' and rn.data:find('code already wrote ' .. w1, 1, true) ~= nil
+    and vim.fn.filereadable(root .. '/.ai/tickets/030-reorder-calc.md') == 0, rn)
   check('not in other chats', #ps.write_approved_tickets({ bufnr = before.bufnr, messages = gate_msgs('Looks good, write them.').messages }) == 0)
-  os.remove(root .. '/.ai/tickets/030-reorder-calc.md'); os.remove(root .. '/.ai/tickets/031-render-reorder.md')
+  os.remove(root .. '/' .. w1); os.remove(root .. '/' .. w2)
+
+  -- 4.5 review fixes: numbering never reuses another spec's ticket by slug; same slugs, shared numbers.
+  do
+    wf(root .. '/.ai/tickets/001-cli.md', '# 001: Old CLI (spec A)\n')
+    local LIST_B = '001-cli: New CLI for B | depends_on: none | test: t1\n002-export: Export | depends_on: 001 | test: t2\n003-x: X1 | depends_on: none | test: t3\n004-x: X2 | depends_on: 003-x, 001-cli | test: t4'
+    local bmsgs = { bufnr = gate.bufnr, messages = { { role = 'user', content = ps.SKILL_PROMPT_PREFIX .. '\nspec' }, { role = 'llm', content = LIST_B }, { role = 'user', content = 'Approve.' } } }
+    local n0 = tonumber(ps.next_number('tickets'))
+    local bw = ps.write_approved_tickets(bmsgs)
+    local function num(k) return string.format('%03d', n0 + k) end
+    check("numbering: another spec's ticket with the same slug is not reused", vim.deep_equal(bw, {
+      '.ai/tickets/' .. num(0) .. '-cli.md', '.ai/tickets/' .. num(1) .. '-export.md', '.ai/tickets/' .. num(2) .. '-x.md', '.ai/tickets/' .. num(3) .. '-x.md' }), { bw, n0 })
+    check('numbering: the earlier ticket is untouched', rd(root .. '/.ai/tickets/001-cli.md') == '# 001: Old CLI (spec A)\n')
+    check('numbering: depends_on points at the new ticket, not the old one', (rd(root .. '/' .. (bw[2] or '?')) or ''):find('depends_on: [' .. num(0) .. ']', 1, true) ~= nil, rd(root .. '/' .. (bw[2] or '?')))
+    check('numbering: full ids in depends_on are remapped by id', (rd(root .. '/' .. (bw[4] or '?')) or ''):find('depends_on: [' .. num(2) .. '-x, ' .. num(0) .. '-cli]', 1, true) ~= nil, rd(root .. '/' .. (bw[4] or '?')))
+    local mw = cmd({ chat = bmsgs }, { mode = 'replace', path = '.ai/tickets/001-cli.md', content = '# 001: New CLI\n' })
+    check("numbering: the model's write to its proposed path is answered with the new file, the old one kept", mw.data:find('code already wrote .ai/tickets/' .. num(0) .. '-cli.md', 1, true) ~= nil
+      and rd(root .. '/.ai/tickets/001-cli.md') == '# 001: Old CLI (spec A)\n', mw)
+    for _, f in ipairs(bw) do os.remove(root .. '/' .. f) end
+    os.remove(root .. '/.ai/tickets/001-cli.md')
+    local ids, nums = ps.ticket_numbers({ { id = '010-a' }, { id = '010-b' }, { id = '011-c' } })
+    check('remap: a number two proposed tickets share stays as written', ps.remap_depends('010', ids, nums) == '010' and nums['010'] == false, nums)
+    check('remap: an id outside the proposal stays as written', ps.remap_depends('003-z, 011', ids, nums) == '003-z, ' .. ids['011-c']:match('^%d+'), ps.remap_depends('003-z, 011', ids, nums))
+    check('remap: a longer number is not a ticket number', ps.remap_depends('0110', ids, nums) == '0110')
+  end
+  -- 4.5: after a ticket list, code says what reply writes them and the numbers it will use.
+  local shown_hint = {}
+  local hchat = { bufnr = gate.bufnr, add_buf_message = function(_, m) table.insert(shown_hint, m.content) end,
+    messages = { { role = 'user', content = ps.SKILL_PROMPT_PREFIX .. '\nspec' }, { role = 'llm', content = LIVE_LIST } } }
+  local hint = ps.show_ticket_approval(hchat) or ''
+  check('approval note: names the reply that writes them', hint:find('reply `approve`', 1, true) and hint:find('"looks good"', 1, true) and hint:find('nothing is written until you approve', 1, true), hint)
+  check('approval note: the numbers code will use', hint:find('030-reorder-calc → ' .. nxt .. '-reorder-calc', 1, true) ~= nil, hint)
+  check('approval note: shown in the chat, once per list', #shown_hint == 1 and ps.show_ticket_approval(hchat) == nil and #shown_hint == 1)
+  table.insert(hchat.messages, { role = 'user', content = 'Looks good, write them.' })
+  table.insert(hchat.messages, { role = 'llm', content = 'Wrote 030-reorder-calc and 031-render-reorder.' })
+  check('approval note: not after the list was approved', ps.show_ticket_approval(hchat) == nil)
+  check('approval note: not in other chats', ps.show_ticket_approval({ bufnr = before.bufnr, messages = { { role = 'llm', content = LIVE_LIST } } }) == nil)
+  wf(root .. '/.ai/tickets/090-q.md', '# 090: Q\n')
+  local later = { bufnr = gate.bufnr, add_buf_message = function() end, messages = { { role = 'user', content = 'what should I do next' }, { role = 'llm', content = 'Run /implement .ai/tickets/090-q.md next; 090-q: Q is the first ticket.' } } }
+  check('approval note: not for a reply that only mentions tickets already written', ps.show_ticket_approval(later) == nil)
+  os.remove(root .. '/.ai/tickets/090-q.md')
 
   -- ---- /implement: a bare check_step marks the chat's own ticket (seen live: the model called
   --      update_plan with only mode='check_step' until the failure cap) ----
@@ -290,6 +366,19 @@ local ok, err = xpcall(function()
   run_skill('CodeCompanion /implement .ai/tickets/041-render.md')
   local ichat = cc.last_chat()
   check('/implement chat is marked with its ticket', ps.skill_chat(ichat.bufnr) == 'implement')
+  -- /implement's tools: the agent's, without ask_questions (seen live: the model asked a question
+  -- with it, the turn stayed open waiting for an answer, and none of /implement's checks ran).
+  do
+    local reg = ichat.tool_registry or {}
+    local got = (reg.groups or {}).implement or {}
+    local has = function(name) return vim.tbl_contains(got, name) end
+    check('/implement gets the edit and command tools', has('edit_file') and has('create_file') and has('run_command') and has('overwrite_file'), got)
+    check('/implement does not get ask_questions', not has('ask_questions') and not ((reg.schemas or {})['ask_questions']), got)
+    check('/implement keeps the agent system prompt', vim.iter(ichat.messages):any(function(m)
+      return m.role == 'system' and type(m.content) == 'string' and m.content:find('You are an automated coding agent', 1, true) ~= nil end))
+    check('@{agent} in your own chats keeps ask_questions',
+      vim.tbl_contains(require('codecompanion.config').interactions.chat.tools.groups.agent.tools, 'ask_questions'))
+  end
   local ires = ps.tool_def().cmds[1]({ chat = { bufnr = ichat.bufnr, messages = { { role = 'llm', content = '', tools = { calls = { { id = 'e1', ['function'] = { name = 'edit_file', arguments = '{"filepath":"render.py"}' } } } } }, { role = 'tool', tools = { call_id = 'e1', id = 'e1', name = 'edit_file' }, content = 'Edited render.py' } } } }, { mode = 'check_step' })
   local iplan = rd(root .. '/.ai/plans/feat-foo.md') or ''
   check('/implement: a bare check_step marks its ticket (041), not the Active step', ires.status == 'success' and iplan:find('%- %[x%] %*%*2%*%* 041%-render') and iplan:find('%- %[ %] %*%*1%*%*'), { ires, iplan })
@@ -322,6 +411,33 @@ local ok, err = xpcall(function()
   vim.api.nvim_exec_autocmds('User', { pattern = 'CodeCompanionChatSubmitted', data = { bufnr = ichat.bufnr } })
   check('auto-mark: a new submission starts a new turn', ps.auto_mark_implement(step_calls(GOOD_RUN)) == 2)
   check('auto-mark: only /implement chats', ps.auto_mark_implement({ bufnr = 9700, messages = step_calls({ { 'edit_file', 'r.py', 'ok' }, { 'run_command', 'python3 -m unittest', OKRUN } }).messages }) == nil)
+  -- A rollover in phase 2 after the code was written (seen live in the workflow run: the fresh chat
+  -- only ran the tests, they passed, and the step was never marked).
+  local unmark = function() wf(root .. '/.ai/plans/feat-foo.md', (rd(root .. '/.ai/plans/feat-foo.md') or ''):gsub('%- %[x%] %*%*2%*%*', '- [ ] **2**')) end
+  unmark()
+  check('auto-mark: a passing run with no code edit anywhere marks nothing', ps.auto_mark_implement(step_calls({ { 'run_command', 'python3 -m unittest', OKRUN } })) == nil)
+  local imeta = ps.skill_meta(ichat.bufnr)
+  imeta.phase = 'implement'
+  ichat.messages = step_calls({ { 'edit_file', 'render.py', 'Edited render.py' }, { 'run_command', 'python3 -m unittest', FAILRUN } }).messages
+  check('rollover in phase 2: inherit_skill arms the fresh chat', ps.inherit_skill(ichat.bufnr) == true)
+  local fresh = cc.chat()
+  vim.wait(300)
+  check('rollover in phase 2: the fresh chat knows the code was edited before', ps.skill_chat(fresh.bufnr) == 'implement'
+    and (ps.skill_meta(fresh.bufnr) or {}).code_edited_before == true, ps.skill_meta(fresh.bufnr))
+  local function fresh_calls(list) local t = step_calls(list); t.bufnr = fresh.bufnr; return t end
+  check('rollover in phase 2: the fresh chat still needs a failing run to stay unmarked', ps.auto_mark_implement(fresh_calls({ { 'run_command', 'python3 -m unittest', FAILRUN } })) == nil)
+  check('rollover in phase 2: its own edit after the passing run marks nothing', ps.auto_mark_implement(fresh_calls({ { 'run_command', 'python3 -m unittest', OKRUN }, { 'edit_file', 'render.py', 'Edited render.py' } })) == nil)
+  check('rollover in phase 2: passing tests in the fresh chat mark the step', ps.auto_mark_implement(fresh_calls({ { 'run_command', 'python3 -m unittest', OKRUN } })) == 2)
+  unmark()
+  -- Only code edits count: a chat that touched only tests before the rollover carries nothing over.
+  imeta.code_edited_before = nil
+  fresh.messages = fresh_calls({ { 'edit_file', 'tests/test_render.py', 'Edited tests/test_render.py' }, { 'run_command', 'python3 -m unittest', FAILRUN } }).messages
+  ps.inherit_skill(fresh.bufnr)
+  local fresh2 = cc.chat()
+  vim.wait(300)
+  check('rollover in phase 2: test-only edits before the rollover are not code', (ps.skill_meta(fresh2.bufnr) or {}).code_edited_before == nil, ps.skill_meta(fresh2.bufnr))
+  local f2 = step_calls({ { 'run_command', 'python3 -m unittest', OKRUN } }); f2.bufnr = fresh2.bufnr
+  check('rollover in phase 2: so passing tests alone mark nothing', ps.auto_mark_implement(f2) == nil)
   os.remove(root .. '/.ai/tickets/041-render.md')
   if saved_plan3 then wf(root .. '/.ai/plans/feat-foo.md', saved_plan3) end
 
@@ -344,6 +460,155 @@ local ok, err = xpcall(function()
   res = cmd(plain, { mode = 'append', path = '.ai/glossary.md', content = '- **SKU**: stock keeping unit' })
   check('glossary append works', res.status == 'success' and (rd(root .. '/.ai/glossary.md') or ''):find('SKU', 1, true) ~= nil, res)
   check('next_number counts existing tickets', ps.next_number('tickets') == '014', ps.next_number('tickets'))
+
+  -- ---- 4.1: worked examples in specs, tickets and /implement (a wrong expected value in a
+  --      model-written test failed every later check in workflow run #5) ----
+  local SPEC_EX = table.concat({
+    '# Spec: Reorder', '', '## Problem', 'p', '', '## Behaviour',
+    '1. Suggested quantity is 2 x reorder_at minus quantity, never negative.',
+    '2. Items above reorder_at are left out.',
+    '3. The report says Nothing to reorder. when empty.', '',
+    '## Examples',
+    '- 1: reorder_at=5, quantity=2 → 8',
+    '- **Item 1**: reorder_at=3, quantity=7 -> 0 (never negative)',
+    '- Item 2: reorder_at=5, quantity=6 => left out',
+    '- reorder_at=5: a value, not an item number -> ignored as an item',
+    '', '## Test seams', '- x', '',
+  }, '\n')
+  local ex = ps.spec_examples(SPEC_EX)
+  check('examples: Behaviour items found', vim.deep_equal(ex.items, { 1, 2, 3 }), ex.items)
+  check('examples: numbered by "1:", "**Item 1**:" and "Item 2:" with any arrow', ex.examples[1] and #ex.examples[1] == 2 and ex.examples[2] and ex.examples[2][1] == 'reorder_at=5, quantity=6 => left out', ex.examples)
+  check('examples: "reorder_at=5:" is a value, not item 5', ex.examples[5] == nil and #ex.unnumbered == 1, ex)
+  check('examples: item 3 has none', vim.deep_equal(ex.missing, { 3 }), ex.missing)
+  check('examples note names the item without an example', (ps.examples_note(SPEC_EX) or ''):find('item%(s%) 3 have no example') ~= nil, ps.examples_note(SPEC_EX))
+  check('examples note: no section at all', (ps.examples_note('# Spec: X\n\n## Behaviour\n1. a\n') or ''):find('no `## Examples` section', 1, true) ~= nil)
+  check('examples note: a line without an arrow is not an example', (ps.examples_note('# Spec: X\n\n## Behaviour\n1. a\n\n## Examples\n- 1: just words\n') or ''):find('no `## Examples`', 1, true) ~= nil)
+  local SPEC_OK = SPEC_EX:gsub('## Test seams', '- 3: no items at or below reorder_at → "Nothing to reorder."\n\n## Test seams')
+  check('examples note: none when every item has one', ps.examples_note(SPEC_OK) == nil, ps.examples_note(SPEC_OK))
+  check('examples: numbered-list form "1. ... →" counts for item 1', (ps.spec_examples('## Behaviour\n1. a\n\n## Examples\n1. qty 2 → 8\n').examples[1] or {})[1] == 'qty 2 → 8')
+
+  -- A spec written without examples is saved, and the model is told what is missing.
+  local excmd, exchat = ps.tool_def().cmds[1], { chat = { bufnr = 9600, messages = {} } }
+  res = excmd(exchat, { mode = 'replace', path = '.ai/specs/ex.md', content = SPEC_EX })
+  check('spec missing an example: saved, model told which item', res.status == 'success' and res.data:find('Saved, but Behaviour item(s) 3 have no example', 1, true) ~= nil, res)
+  res = excmd(exchat, { mode = 'replace', path = '.ai/specs/ex.md', content = SPEC_OK })
+  check('complete spec: no examples note', res.status == 'success' and not res.data:find('Saved, but', 1, true), res)
+  res = excmd(exchat, { mode = 'replace', path = '.ai/tickets/090-x.md', content = '# 090: X\n' })
+  check('examples note only for specs', not res.data:find('Examples', 1, true), res)
+  os.remove(root .. '/.ai/tickets/090-x.md')
+
+  -- After /to-spec, code shows the examples in the chat for you to check, once per version.
+  excmd(exchat, { mode = 'replace', path = '.ai/specs/ex.md', content = SPEC_EX })
+  local shown = {}
+  local showchat = { bufnr = 9600, messages = {}, add_buf_message = function(_, m) table.insert(shown, m.content) end }
+  local msg = ps.show_spec_examples(showchat)
+  check('examples shown in the chat after /to-spec', #shown == 1 and msg:find('Check these examples before /to-tickets', 1, true) and msg:find('- 1: reorder_at=5, quantity=2 → 8', 1, true) and msg:find('Missing: Behaviour item(s) 3', 1, true), shown)
+  check('examples shown once per spec version', ps.show_spec_examples(showchat) == nil and #shown == 1)
+  excmd(exchat, { mode = 'replace', path = '.ai/specs/ex.md', content = SPEC_OK })
+  check('a revised spec shows its examples again, without the missing note', (ps.show_spec_examples(showchat) or ''):find('Nothing to reorder', 1, true) and not shown[2]:find('Missing:', 1, true), shown[2])
+  check('nothing shown for a chat that wrote no spec', ps.show_spec_examples({ bufnr = 9601, add_buf_message = function() error('shown') end }) == nil)
+
+  -- Prompts: /grill asks for a concrete example; /to-spec has the Examples section; /to-tickets
+  -- asks for covers and leaves writing to code.
+  r = run_skill('CodeCompanion /grill reorder')
+  check('/grill asks for a concrete example on calculations', r.text:find('ask me for one concrete example', 1, true) ~= nil)
+  r = run_skill('CodeCompanion /to-spec')
+  check('/to-spec: Examples section in the structure', r.text:find('## Examples (at least one per Behaviour item', 1, true) ~= nil)
+  check('/to-spec: unsure values go to Open questions', r.text:find('never a guess', 1, true) ~= nil)
+  r = run_skill('CodeCompanion /to-tickets .ai/specs/ex.md')
+  local exgate = cc.last_chat()
+  check('/to-tickets: proposal format has covers', r.text:find('covers: <Behaviour item numbers>', 1, true) ~= nil)
+  check('/to-tickets: the spec with its examples is in the prompt', r.last:find('reorder_at=5, quantity=2 → 8', 1, true) ~= nil)
+
+  -- On approval, code copies the covered items' examples into each ticket.
+  local EX_LIST = table.concat({
+    '050-calc: Reorder quantity | covers: 1 | depends_on: none | test: test_reorder_qty',
+    '051-report: Reorder report | covers: 2, 3 | depends_on: 050 | test: test_report',
+    '052-docs: Docs | depends_on: 051 | test: test_docs',
+  }, '\n')
+  local exparsed = ps.parse_ticket_proposal({ messages = { { role = 'llm', content = EX_LIST }, { role = 'user', content = 'ok' } } })
+  check('proposal covers parsed', vim.deep_equal(exparsed[1].covers, { 1 }) and vim.deep_equal(exparsed[2].covers, { 2, 3 }) and #exparsed[3].covers == 0, exparsed)
+  check('proposal title stops before covers', exparsed[1].title == 'Reorder quantity', exparsed[1].title)
+  local exmsgs = { bufnr = exgate.bufnr, messages = { { role = 'user', content = ps.SKILL_PROMPT_PREFIX .. '\nspec' }, { role = 'llm', content = EX_LIST }, { role = 'user', content = 'Looks good, write them.' } } }
+  local exwrote = ps.write_approved_tickets(exmsgs)
+  local p50, p51, p52 = exwrote[1] or '?', exwrote[2] or '?', exwrote[3] or '?'
+  local n50, n51 = p50:match('tickets/(.-)%.md$') or '?', p51:match('tickets/(.-)%.md$') or '?'
+  local t50, t51, t52 = rd(root .. '/' .. p50) or '', rd(root .. '/' .. p51) or '', rd(root .. '/' .. p52) or ''
+  -- 4.5: the spec's own words for the covered items go into the Goal.
+  check("Goal: the spec's words for the item it covers", t50:find("## Goal\nReorder quantity.\n\nThe spec's words for this ticket (.ai/specs/ex.md):\n- 1. Suggested quantity is 2 x reorder_at minus quantity, never negative.\n", 1, true) ~= nil, t50)
+  check('Goal: both covered items, verbatim', t51:find('- 2. Items above reorder_at are left out.\n- 3. The report says Nothing to reorder. when empty.', 1, true) ~= nil, t51)
+  check('Goal: a ticket without covers gets only its title', t52:find('## Goal\nDocs.\n\n## Acceptance', 1, true) ~= nil, t52)
+  check('ticket names its spec and items', #exwrote == 3 and t50:find('spec: .ai/specs/ex.md (items 1)', 1, true) ~= nil, t50)
+  check('ticket gets the examples of the items it covers, and only those', t50:find('- Spec item 1: reorder_at=5, quantity=2 → 8', 1, true) and t50:find('quantity=7 -> 0', 1, true) and not t50:find('Spec item 2', 1, true), t50)
+  check('ticket covering 2 and 3 gets item 2\'s example (3 has none)', t51:find('Spec item 2: reorder_at=5, quantity=6 => left out', 1, true) and not t51:find('Spec item 1', 1, true), t51)
+  check('ticket with no covers gets every example, told to use the ones it covers', t52:find('use the exact values of the ones this ticket covers', 1, true) and t52:find('Spec item 1', 1, true) and t52:find('ignored as an item', 1, true), t52)
+  check('examples sit under Acceptance, before Files', (t50:find('## Acceptance', 1, true) or 99) < (t50:find('Spec item 1', 1, true) or 0) and (t50:find('Spec item 1', 1, true) or 99) < (t50:find('## Files', 1, true) or 0), t50)
+  -- A model rewrite of a code-written ticket would drop the examples: it is a no-op.
+  res = excmd({ chat = exmsgs }, { mode = 'replace', path = p50, content = '# 050: Reorder quantity\n## Acceptance\n- test\n' })
+  check('model rewrite of a code-written ticket is a no-op', res.status == 'success' and res.data:find('Nothing to do: code already wrote', 1, true) and (rd(root .. '/' .. p50) or ''):find('Spec item 1', 1, true), res)
+  res = excmd({ chat = exmsgs }, { mode = 'replace', path = '.ai/tickets/053-other.md', content = '# 053: Other\n' })
+  check('other ticket writes after approval still work', res.status == 'success' and not res.data:find('Nothing to do', 1, true), res)
+  -- A spec without examples: tickets are written as before, without an Examples block.
+  wf(root .. '/.ai/specs/plain.md', '# Spec: Plain\n\n## Behaviour\n1. a\n')
+  run_skill('CodeCompanion /to-tickets .ai/specs/plain.md')
+  local pgate = cc.last_chat()
+  local p60 = ps.write_approved_tickets({ bufnr = pgate.bufnr, messages = { { role = 'llm', content = '060-a: A | covers: 1 | depends_on: none | test: t' }, { role = 'user', content = 'Looks good, write them.' } } })[1] or '?'
+  local t60 = rd(root .. '/' .. p60) or ''
+  check('ticket from a spec without examples has no Examples block', t60:find('## Acceptance\n- t\n\n## Files', 1, true) ~= nil, t60)
+
+  -- /implement gets the ticket text (its examples are the test values), named or via the Active step.
+  r = run_skill('CodeCompanion /implement ' .. p50)
+  check('/implement: the named ticket text is in the prompt', r.last:find('Ticket (' .. p50 .. '):', 1, true) and r.last:find('Spec item 1: reorder_at=5, quantity=2 → 8', 1, true), r.last:sub(-500))
+  check('/implement: told to use the examples as exact test values', r.text:find("never compute your own expected values", 1, true) ~= nil)
+  local saved_plan4 = rd(root .. '/.ai/plans/feat-foo.md')
+  wf(root .. '/.ai/plans/feat-foo.md', '# Plan: R\n\n## Goal\nr\n\n## Active Decisions\n- x\n\n## Checklist\n- [ ] **1** ' .. n51 .. ': Reorder report\n\n## Current Status\n- **Active step:** 1 ' .. n51 .. ': Reorder report\n- **Latest Handoff:** x\n')
+  r = run_skill('CodeCompanion /implement')
+  check('/implement with no ticket: the Active step\'s ticket text is in the prompt', r.last:find('Ticket (' .. p51 .. '):', 1, true) ~= nil, r.last:sub(-300))
+  wf(root .. '/.ai/plans/feat-foo.md', '# Plan: R\n\n## Goal\nr\n\n## Active Decisions\n- x\n\n## Checklist\n- [ ] **1** Write docs\n\n## Current Status\n- **Active step:** 1 Write docs\n- **Latest Handoff:** x\n')
+  r = run_skill('CodeCompanion /implement')
+  check('/implement on a plan step without a ticket: no ticket block', not r.last:find('Ticket (', 1, true), r.last:sub(-300))
+  -- 4.5: /implement on a review file fixes its findings: both passes' reports, no test phase, no step.
+  wf(root .. '/.ai/reviews/20261130-101010-standards.md', '# Review 20261130-101010: standards\n\n- [high] a.py:2 | "return a + b" | adds without checking None -> guard it\n')
+  wf(root .. '/.ai/reviews/20261130-101010-spec.md', '# Review 20261130-101010: spec\n\n- [medium] 3. The report says Nothing to reorder. when empty.: missing.\n')
+  wf(root .. '/.ai/plans/feat-foo.md', '# Plan: R\n\n## Goal\nr\n\n## Active Decisions\n- x\n\n## Checklist\n- [ ] **1** ' .. n51 .. ': Reorder report\n\n## Current Status\n- **Active step:** 1 ' .. n51 .. ': Reorder report\n- **Latest Handoff:** x\n')
+  r = run_skill('CodeCompanion /implement .ai/reviews/20261130-101010-spec.md')
+  local rchat = cc.last_chat()
+  local rmeta = ps.skill_meta(rchat.bufnr) or {}
+  check('/implement on a review: both reports of that review in the prompt', r.last:find('Review (.ai/reviews/20261130-101010-standards.md + .ai/reviews/20261130-101010-spec.md):', 1, true)
+    and r.last:find('adds without checking None', 1, true) and r.last:find('Nothing to reorder', 1, true), r.last:sub(-700))
+  check('/implement on a review: told to fix the findings, not to mark a step', r.last:find('Fixing review findings', 1, true) and r.last:find("don't mark anything in the plan", 1, true) and not r.last:find('Phase 1 (test)', 1, true), r.last:sub(-400))
+  check('/implement on a review: no ticket, no step, phase 2', rmeta.review == '.ai/reviews/20261130-101010-spec.md' and rmeta.ticket == nil and rmeta.step == nil and rmeta.phase == 'implement', rmeta)
+  local rx = ps.tool_def().cmds[1]({ chat = rchat }, { mode = 'check_step', step_match = '1' })
+  check('/implement on a review: [x] is refused (not a plan step)', rx.status == 'error' and rx.data:find("that isn't a plan step", 1, true) ~= nil, rx)
+  check('/implement on a review: auto-mark marks nothing', ps.auto_mark_implement({ bufnr = rchat.bufnr, messages = { { role = 'llm', content = '', tools = { calls = { { id = 'e', ['function'] = { name = 'edit_file', arguments = '{"filepath":"a.py"}' } } } } }, { role = 'tool', tools = { call_id = 'e', id = 'e', name = 'edit_file' }, content = 'Edited' }, { role = 'llm', content = '', tools = { calls = { { id = 'r', ['function'] = { name = 'run_command', arguments = '{"cmd":"python3 -m unittest"}' } } } } }, { role = 'tool', tools = { call_id = 'r', id = 'r', name = 'run_command' }, content = 'Ran 1 test\n\nOK' } } }) == nil)
+  wf(root .. '/outside-standards.md', 'SECRET OUTSIDE\n')
+  check('review target: no path outside .ai/reviews/', ps ~= nil and require('local_ai.lib.skills').review_target('.ai/reviews/../../outside-standards.md') == nil
+    and require('local_ai.lib.skills').review_target('.ai/reviews/../outside-standards.md') == nil)
+  os.remove(root .. '/outside-standards.md')
+  check('review target: dashed ids work', select(2, require('local_ai.lib.skills').review_target('.ai/reviews/20261130-101010-spec.md'))[1] == '.ai/reviews/20261130-101010-standards.md')
+  r = run_skill('CodeCompanion /implement .ai/reviews/20261130-999999-spec.md')
+  check('/implement on a missing review: no review block (treated as before)', not r.last:find('Fixing review findings', 1, true), r.last:sub(-300))
+  vim.fn.delete(root .. '/.ai/reviews', 'rf')
+  -- 4.5: :LocalPlan lists plans for branches that are gone; :LocalPlanClean! deletes them.
+  do
+    local seen_notes = {}
+    local orig_notify = vim.notify
+    vim.notify = function(m) table.insert(seen_notes, tostring(m)) end
+    wf(root .. '/.ai/plans/gone-branch.md', '# Plan: gone\n')
+    local cur = vim.api.nvim_get_current_buf()
+    vim.cmd('LocalPlan')
+    check(':LocalPlan names plans whose branch is gone', vim.iter(seen_notes):any(function(m) return m:find('.ai/plans/gone-branch.md', 1, true) and m:find(':LocalPlanClean', 1, true) end), seen_notes)
+    vim.api.nvim_set_current_buf(cur)
+    check(':LocalPlan deletes nothing', vim.fn.filereadable(root .. '/.ai/plans/gone-branch.md') == 1)
+    vim.cmd('LocalPlanClean!')
+    check(':LocalPlanClean! deletes it', vim.fn.filereadable(root .. '/.ai/plans/gone-branch.md') == 0 and vim.fn.filereadable(root .. '/.ai/plans/feat-foo.md') == 1)
+    vim.cmd('LocalPlanClean')
+    check(':LocalPlanClean with nothing stale says so', seen_notes[#seen_notes]:find('no plans for branches that no longer exist', 1, true) ~= nil, seen_notes[#seen_notes])
+    vim.notify = orig_notify
+  end
+  if saved_plan4 then wf(root .. '/.ai/plans/feat-foo.md', saved_plan4) end
+  for _, f in ipairs({ p50, p51, p52, '.ai/tickets/053-other.md', p60 }) do os.remove(root .. '/' .. f) end
+  os.remove(root .. '/.ai/specs/ex.md'); os.remove(root .. '/.ai/specs/plain.md')
 end, debug.traceback)
 if not ok then fail = fail + 1; print('FAIL script error: ' .. tostring(err)) end
 

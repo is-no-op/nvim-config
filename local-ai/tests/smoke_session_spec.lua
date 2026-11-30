@@ -24,6 +24,12 @@ local function info(msg) io.stdout:write('info ' .. msg .. '\n') end
 -- ---------------------------------------------------------------------------------------------
 -- Observation: notifications, chat events, approvals, token peaks.
 local notes = {}
+-- Where the server log ends now, so the end-of-run check reads only this session's lines.
+local server_log_start = (function()
+  local f = io.open(vim.fn.expand('~/.local/state/nvim-local/server.log'), 'r')
+  if not f then return 0 end
+  local size = f:seek('end'); f:close(); return size
+end)()
 local orig_notify = vim.notify
 vim.notify = function(msg, level, opts)
   table.insert(notes, { msg = tostring(msg), level = level or vim.log.levels.INFO })
@@ -71,6 +77,15 @@ on('CodeCompanionToolStarted', function(d)
   end
   table.insert(tool_log, entry)
   if d.bufnr then last_tool[d.bufnr] = entry end
+end)
+-- How each tool ended: CodeCompanion records it on the chat just before ToolFinished. An edit that
+-- failed (its text not found) showed no diff, so there was nothing to approve (seen in --session).
+on('CodeCompanionToolFinished', function(d)
+  local t = d.bufnr and last_tool[d.bufnr]
+  if t and t.name == d.name then
+    local okc, c = pcall(function() return require('codecompanion').buf_get_chat(d.bufnr) end)
+    t.status = okc and type(c) == 'table' and c.tools and c.tools.status or nil
+  end
 end)
 local function tools_since(n)
   local out = {}
@@ -271,7 +286,10 @@ local ok, err = xpcall(function()
     -- create_file targets a file that didn't exist.
     local failed_edit = (t.name == 'edit_file' or t.name == 'overwrite_file') and type(t.path) == 'string'
       and vim.fn.filereadable(vim.fn.fnamemodify(t.path, ':p')) == 0
-    if (EDIT_TOOLS[t.name] or t.name == 'run_command') and not t.approved and not failed_edit then table.insert(unasked, t.name .. ' ' .. tostring(t.arg)) end
+    failed_edit = failed_edit or (EDIT_TOOLS[t.name] and t.status == 'error')
+    if (EDIT_TOOLS[t.name] or t.name == 'run_command') and not t.approved and not failed_edit then
+      table.insert(unasked, t.name .. ' ' .. tostring(t.arg) .. ' (status ' .. tostring(t.status) .. ')')
+    end
   end
   check('MECH', '5', 'every file edit and command got its own approval prompt', #unasked == 0, unasked)
   local t1, t1_out = original_test_passes('InventoryTests.test_remove_more_than_stock_raises')
@@ -312,24 +330,24 @@ local ok, err = xpcall(function()
     skip('9', 'Facts line / handoff content', 'no rollover yet')
   end
 
-  -- Row 10: <leader>ah while a reply is running ----------------------------------------------------------
+  -- Row 10: <leader>aH while a reply is running ----------------------------------------------------------
   n_notes = #notes
   local c10 = send('@{agent} Do task 3 from TASK.md, including its test. Run the tests after, then mark the step done in the plan.', { no_wait = true })
   vim.wait(20000, function() return (inflight[c10.bufnr] or 0) > 0 end, 50)
   focus_buf(c10.bufnr)
-  feed('<leader>ah')
-  check('MECH', '10', '<leader>ah during a reply is refused', note_since(n_notes, 'wait for the current turn') ~= nil, notes_since(n_notes))
+  feed('<leader>aH')
+  check('MECH', '10', '<leader>aH during a reply is refused', note_since(n_notes, 'wait for the current turn') ~= nil, notes_since(n_notes))
   settle()
   check('MODEL', '10', 'task 3 implemented (csv module)', file_has(root .. '/inventory/report.py', 'import csv'))
 
-  -- Row 11: <leader>ah when idle -------------------------------------------------------------------------
+  -- Row 11: <leader>aH when idle -------------------------------------------------------------------------
   n_notes = #notes
   local before_buf = chat().bufnr
   focus_buf(before_buf)
-  feed('<leader>ah')
+  feed('<leader>aH')
   settle()
   local roll = note_since(n_notes, 'Context rollover %(manual handoff%)')
-  check('MECH', '11', '<leader>ah hands off and opens a fresh chat', roll ~= nil and chat().bufnr ~= before_buf, notes_since(n_notes))
+  check('MECH', '11', '<leader>aH hands off and opens a fresh chat', roll ~= nil and chat().bufnr ~= before_buf, notes_since(n_notes))
   check('MODEL', '11', 'model wrote the handoff itself (not the auto fallback)', roll ~= nil and roll:find('written by the model') ~= nil, roll)
   local h11 = ps.get_handoff() or ''
   check('MECH', '11', 'Latest Handoff written (model or auto), never empty', h11 ~= '', h11)
@@ -343,7 +361,7 @@ local ok, err = xpcall(function()
   feed('q')
   vim.wait(5000, function() return (inflight[c12.bufnr] or 0) == 0 end, 50)
   check('MECH', '12', 'q stops the reply', (inflight[c12.bufnr] or 0) == 0)
-  feed('<leader>ah')
+  feed('<leader>aH')
   check('MECH', '12', 'handoff starts right after stopping', note_since(n_notes, 'running handoff') ~= nil and not note_since(n_notes, 'already in progress'), notes_since(n_notes))
   settle()
   check('MECH', '12', 'nothing was queued behind the stopped turn', note_since(n_notes, 'Message queued') == nil, notes_since(n_notes))
@@ -425,6 +443,23 @@ local ok, err = xpcall(function()
     skip('7', 'hard-limit rollover at 12k', 'no chat reached 12k')
   end
   check('MECH', '-', 'no chat ran past the 16k context', maxpeak < 16384, maxpeak)
+  -- A request over the context is rejected by the server and never shows up as a token peak (seen in
+  -- --session: a 16,779-token request while the peak read 16,248). Look in the server log since the start.
+  local sl = io.open(vim.fn.expand('~/.local/state/nvim-local/server.log'), 'r')
+  local over = 0
+  if sl then
+    sl:seek('set', server_log_start or 0)
+    for line in sl:lines() do
+      if line:find('exceeds the available context size', 1, true) then over = over + 1 end
+    end
+    sl:close()
+  end
+  check('MECH', '-', 'no request was rejected for exceeding the context', over == 0, over)
+  for b, t in pairs(peak) do
+    if t >= 12000 then
+      info(string.format('chat %d peaked at %d; emergency state: %s', b, t, vim.inspect(cg.debug_state(b), { newline = ' ', indent = '' })))
+    end
+  end
   local rollovers = {}
   for _, n in ipairs(notes) do if n.msg:find('Context rollover') then table.insert(rollovers, n.msg) end end
   info('rollovers: ' .. #rollovers .. ' | ' .. table.concat(rollovers, ' | '))
@@ -434,8 +469,16 @@ if not ok then
   results.MECH[2] = results.MECH[2] + 1
   io.stdout:write('FAIL MECH  -    script error: ' .. tostring(err) .. '\n')
 end
--- Save messages for collect-smoke.sh.
-pcall(vim.fn.writefile, vim.split(vim.fn.execute('messages'), '\n'), root .. '/messages.txt')
+-- Save messages for collect-smoke.sh: every notification of the run (the :messages history is
+-- empty in a headless run, so the file used to be blank), then :messages.
+pcall(function()
+  local lines = {}
+  for _, n in ipairs(notes) do
+    for _, l in ipairs(vim.split(n.msg, '\n')) do table.insert(lines, l) end
+  end
+  vim.list_extend(lines, vim.split(vim.fn.execute('messages'), '\n'))
+  vim.fn.writefile(lines, root .. '/messages.txt')
+end)
 io.stdout:write(string.format('RESULT smoke_session_spec: mechanics %d passed, %d failed; model behaviour %d of %d; %d skipped',
   results.MECH[1], results.MECH[2], results.MODEL[1], results.MODEL[1] + results.MODEL[2], results.SKIP) .. '\n')
 vim.cmd('cquit ' .. (results.MECH[2] > 0 and 1 or 0))

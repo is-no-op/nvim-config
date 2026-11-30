@@ -24,8 +24,12 @@ local state = {
   skill_chat = {}, -- [bufnr] = "to-tickets" | "to-spec" | "retro": skills whose chats get extra rules in code
   skill_meta = {}, -- [bufnr] = extra data from the skill's prompt (e.g. { path = ".ai/retros/..." })
   pending_skill = nil, -- { name, at, meta }: armed by a skill's prompt; the next chat created takes it
-  spec_written = {}, -- [bufnr] = true once a /to-spec chat wrote a spec file
+  spec_written = {}, -- [bufnr] = the spec's rel path once a /to-spec chat wrote one
+  examples_shown = {}, -- [bufnr] = the spec text whose examples were last shown in that /to-spec chat
+  code_tickets = {}, -- [bufnr] = { [rel] = true } tickets code wrote from the approved list
   tickets_written_for = {}, -- [bufnr] = the approving user message whose ticket list code already wrote
+  ticket_renames = {}, -- [bufnr] = { [the model's ticket path] = the path code wrote it to (4.5: code numbers tickets) }
+  approval_hint_for = {}, -- [bufnr] = the ticket-list reply code already added the approval note to
   turn_stopped = {}, -- [bufnr] = true when the current turn was stopped (q, emergency stop)
 }
 
@@ -76,26 +80,29 @@ local function write_file(path, content)
   return true
 end
 
----Line range (inclusive) of the "## Checklist" section, or the whole text when there is none.
----Only checklist lines are steps: seen live, the model put "- [x] Use argparse" boxes under Active
----Decisions, which counted as steps and shifted every step number.
----@param lines string[]
----@return integer first, integer last
-local function checklist_range(lines)
-  local first, last
-  for i, l in ipairs(lines) do
-    if not first and l:match("^##%s+Checklist") then
-      first = i + 1
-    elseif first and l:match("^##%s") then
-      last = i - 1
-      break
+-- The pure plan helpers are shared with `nvim` (Claude Code): lua/workflow/plan.lua in this repo. An
+-- nvim-local set up before that module existed has no lua/workflow link, so load it from the repo
+-- this file lives in (<repo>/local-ai/config/lua/local_ai/lib/plan_store.lua).
+local shared
+do
+  local ok, mod = pcall(require, "workflow.plan")
+  if not ok then
+    local src = debug.getinfo(1, "S").source:sub(2)
+    local repo = vim.fn.fnamemodify(vim.uv.fs_realpath(src) or src, ":h:h:h:h:h:h")
+    local okd, loaded = pcall(dofile, repo .. "/lua/workflow/plan.lua")
+    if not okd then
+      error("nvim-local: can't load lua/workflow/plan.lua (re-run setup-local.sh): " .. tostring(loaded))
     end
+    mod = loaded
+    package.loaded["workflow.plan"] = mod
   end
-  if not first then
-    return 1, #lines
-  end
-  return first, last or #lines
+  shared = mod
 end
+M.shared = shared
+
+-- Line range of the "## Checklist" section (only checklist lines are steps: seen live, boxes under
+-- Active Decisions shifted every step number).
+local checklist_range = shared.checklist_range
 
 local function count_all_steps(text)
   if type(text) ~= "string" or text == "" then
@@ -120,52 +127,25 @@ local function count_checked_steps(text)
   return (count_all_steps(text))
 end
 
-local function git_cmd(cwd, args)
-  local cmd = vim.list_extend({ "git", "-C", cwd }, args)
-  local ok, obj = pcall(function()
-    return vim.system(cmd, { text = true }):wait(2000)
-  end)
-  if not ok or not obj or obj.code ~= 0 then
-    return nil
-  end
-  local out = vim.trim(obj.stdout or "")
-  return out ~= "" and out or nil
-end
-
 ---Sanitize a git branch name into a safe filename stem (e.g. "feat/foo" -> "feat-foo").
 ---@param branch string
 ---@return string
 function M.sanitize_branch(branch)
-  local s = (branch or ""):gsub("[/\\:%s]+", "-"):gsub("[^%w%-_%.]", "-"):gsub("%-+", "-")
-  s = s:gsub("^[%.%-]+", ""):gsub("[%.%-]+$", "")
-  return s ~= "" and s or "plan"
+  return shared.sanitize_branch(branch)
 end
 
 ---Resolve repo root (git top-level if inside a repo, else cwd).
 ---@param cwd? string
 ---@return string root, boolean in_git
 function M.resolve_root(cwd)
-  local dir = norm(cwd or vim.fn.getcwd())
-  local top = git_cmd(dir, { "rev-parse", "--show-toplevel" })
-  if top then
-    return norm(top), true
-  end
-  return dir, false
+  return shared.resolve_root(cwd)
 end
 
 ---Detect current git branch (handles detached HEAD cleanly).
 ---@param root string
 ---@return string?
 function M.current_branch(root)
-  local branch = git_cmd(root, { "rev-parse", "--abbrev-ref", "HEAD" })
-  if not branch then
-    return nil
-  end
-  if branch == "HEAD" then
-    local sha = git_cmd(root, { "rev-parse", "--short", "HEAD" })
-    return sha and ("detached-" .. sha) or nil
-  end
-  return branch
+  return shared.current_branch(root)
 end
 
 ---Return resolved workspace paths and existence flags for the active plan.
@@ -294,6 +274,8 @@ local DONE_WORDS = {
 M.SKILL_PROMPT_PREFIX = "Project snapshot (gathered by code):"
 -- /review seeds its follow-up chat with a message starting with this (lib/review.lua RESULTS_PREFIX).
 M.REVIEW_RESULTS_PREFIX = "Review results (gathered by code):"
+-- /implement's test check (lib/test_gate.lua) sends the model messages starting with this.
+M.TEST_GATE_PREFIX = "Test check (by code):"
 
 ---Is `text` something the user wrote (not Context Guard's prompt or a skill's prompt)?
 ---@param text any
@@ -304,7 +286,7 @@ local function is_user_words(text)
   end
   local t = vim.trim(text)
   return not t:find("^%[Context Guard") and not vim.startswith(t, M.SKILL_PROMPT_PREFIX)
-    and not vim.startswith(t, M.REVIEW_RESULTS_PREFIX)
+    and not vim.startswith(t, M.REVIEW_RESULTS_PREFIX) and not vim.startswith(t, M.TEST_GATE_PREFIX)
 end
 M._is_user_words = is_user_words -- exposed for tests
 
@@ -329,7 +311,7 @@ local function says_done(text)
   return false
 end
 
----Files changed in the working tree (git status), excluding the `.ai/` folder. Not git_cmd(): it
+---Files changed in the working tree (git status), excluding the `.ai/` folder. Not a trimming git helper: it
 ---trims the whole output, which strips the first line's leading status space (" M path").
 ---@param root string
 ---@return string[]
@@ -458,16 +440,19 @@ M._has_test_setup = has_test_setup -- exposed for tests
 ---Names of the failing tests in a test run's output (unittest "FAIL:/ERROR: name", pytest
 ---"FAILED path::name", go "--- FAIL: name", TAP "not ok N name").
 ---@param out? string
----@return table<string, boolean> set, integer count
+---@return table<string, string> set name -> the output line naming it (for telling which file it is in), integer count
 local function test_failures(out)
   local set, n = {}, 0
   for line in (out or ""):gmatch("[^\n]+") do
     local l = vim.trim(line)
     -- (pytest's "FAILED path::name"; not unittest's summary "FAILED (failures=1)")
-    local name = l:match("^FAIL: (%S+)") or l:match("^ERROR: (%S+)") or l:match("^FAILED ([^%s(]%S*)")
+    -- unittest names keep their "(module.Class.test)" part: a bare method name is the same in
+    -- every file (4.3 review: an old failing test_empty hid a new one elsewhere).
+    local name = l:match("^FAIL: (%S+ %b())") or l:match("^ERROR: (%S+ %b())")
+      or l:match("^FAIL: (%S+)") or l:match("^ERROR: (%S+)") or l:match("^FAILED ([^%s(]%S*)")
       or l:match("^%-%-%- FAIL: (%S+)") or l:match("^not ok %d+%s*%-?%s*(.+)$")
     if name and not set[name] then
-      set[name] = true
+      set[name] = l
       n = n + 1
     end
   end
@@ -544,8 +529,22 @@ function M.verified_done(chat)
     return false
   end
   local t = analyse_tests(write_calls(chat))
-  return t.last_code_edit ~= nil and t.last_pass ~= nil and t.last_pass > t.last_code_edit and t.last_i == t.last_pass
+  -- After a rollover in phase 2 the code may have been written in the previous chat (seen live: the
+  -- fresh chat only ran the tests, they passed, and the step was never marked). That earlier edit
+  -- counts, but this chat must still run the tests and pass, after any edit of its own.
+  local meta = state.skill_meta[chat.bufnr]
+  local edited_before = type(meta) == "table" and meta.code_edited_before == true
+  if t.last_code_edit == nil and not edited_before then
+    return false
+  end
+  return t.last_pass ~= nil and (t.last_code_edit == nil or t.last_pass > t.last_code_edit) and t.last_i == t.last_pass
 end
+
+-- Shared with lib/test_gate.lua.
+M._write_calls = write_calls
+M._analyse_tests = analyse_tests
+M._is_code_path = is_code_path
+M._test_failures_of = test_failures
 
 ---Is there evidence in `chat` that work was actually finished?
 ---  * the user said something is done (not negated; Context Guard's own prompts don't count), or
@@ -648,15 +647,7 @@ end
 ---@param text string
 ---@param label string e.g. "Latest Handoff"
 ---@return string?
-local function field_value(text, label)
-  for line in (text or ""):gmatch("[^\n]+") do
-    local v = line:match("^%s*[-*]%s*%*%*" .. label:gsub("%s", "%%s") .. ":%*%*%s*(.-)%s*$")
-    if v then
-      return (v:gsub("%s+", " "))
-    end
-  end
-  return nil
-end
+local field_value = shared.field_value
 
 ---During a Context Guard handoff, is the plan's Latest Handoff left unchanged even though something
 ---changed (a step marked [x], Active step moved, or this chat edited files / ran commands)?
@@ -697,23 +688,7 @@ end
 ---@param text string
 ---@return { line: integer, checked: boolean, number: integer, text: string }[]
 function M.checklist_items(text)
-  local items = {}
-  local all = vim.split(text or "", "\n", { plain = true })
-  local first, last = checklist_range(all)
-  for i = first, last do
-    local line = all[i]
-    local mark, rest = line:match("^%s*[-*]%s*%[([ xX])%]%s*(.*)$")
-    if mark then
-      local label, body = rest:match("^%*%*(%d+)%*%*%s*(.*)$")
-      table.insert(items, {
-        line = i,
-        checked = mark ~= " ",
-        number = label and tonumber(label) or (#items + 1),
-        text = vim.trim((body or rest):gsub("[`*]", "")),
-      })
-    end
-  end
-  return items
+  return shared.checklist_items(text)
 end
 
 ---Lowercase, punctuation → spaces, single-spaced, padded with spaces (for whole-phrase matching).
@@ -800,21 +775,33 @@ function M.unchecked_steps(cwd)
   return out
 end
 
+---Is `msg` a message the user typed? Not code's prompts, and not CodeCompanion's hidden user-role
+---context (a watched file's diff is added as a hidden user message on every submit; 4.3 review).
+---@param msg table
+---@return boolean
+local function is_typed_message(msg)
+  return type(msg) == "table" and msg.role == "user" and is_user_words(msg.content)
+    and not (type(msg.opts) == "table" and msg.opts.visible == false) and msg.context == nil
+end
+M._is_typed_message = is_typed_message
+
 ---Latest user message in the chat, skipping Context Guard's own handoff prompt.
 ---@param chat? table
----@return string?
+---@return string?, integer? index
 local function latest_user_text(chat)
   if type(chat) ~= "table" or type(chat.messages) ~= "table" then
     return nil
   end
   for i = #chat.messages, 1, -1 do
     local msg = chat.messages[i]
-    if msg.role == "user" and is_user_words(msg.content) then
-      return msg.content
+    if is_typed_message(msg) then
+      return msg.content, i
     end
   end
   return nil
 end
+
+M._latest_user_text = latest_user_text
 
 ---Steps that are [x] in `new_text` but were not in `old_text`, as "N text".
 local function newly_checked(old_text, new_text)
@@ -1694,9 +1681,10 @@ end
 M._proposal_shown = proposal_shown -- exposed for tests
 
 ---The ticket lines of the model's last proposal before the user's latest message, parsed:
----"NNN-slug: title | depends_on: ... | test: ..." (bullets, numbering and bold allowed).
+---"NNN-slug: title | covers: 1, 2 | depends_on: ... | test: ..." (bullets, numbering and bold allowed;
+---`covers` names the spec's Behaviour items, and is optional).
 ---@param chat table
----@return { id: string, title: string, depends: string, test: string }[]
+---@return { id: string, title: string, depends: string, test: string, covers: integer[] }[]
 function M.parse_ticket_proposal(chat)
   local msgs = type(chat) == "table" and chat.messages or {}
   local last_user
@@ -1709,24 +1697,90 @@ function M.parse_ticket_proposal(chat)
   for i = (last_user or (#msgs + 1)) - 1, 1, -1 do
     local m = msgs[i]
     if (m.role == "llm" or m.role == "assistant") and type(m.content) == "string" then
-      local out, seen = {}, {}
-      for line in m.content:gmatch("[^\n]+") do
-        local id = line:match("%f[%w](%d%d%d%-[%a][%w%-]*)")
-        if id and not seen[id] then
-          local after = line:sub((line:find(id, 1, true)) + #id):gsub("^[%*`]*%s*:?%s*[%*`]*%s*", "")
-          local title = vim.trim((after:match("^([^|]*)") or after):gsub("[%*`]", ""))
-          local depends = vim.trim(line:match("depends_on:%s*([^|]*)") or "none")
-          local test = vim.trim((line:match("test:%s*(.-)%s*$") or ""):gsub("`", ""))
-          seen[id] = true
-          table.insert(out, { id = id, title = title ~= "" and title or id, depends = depends, test = test })
-        end
-      end
+      local out = M.parse_ticket_lines(m.content)
       if #out > 0 then
         return out
       end
     end
   end
   return {}
+end
+
+---The ticket lines in one reply (see parse_ticket_proposal).
+---@param content string
+---@return { id: string, title: string, depends: string, test: string, covers: integer[] }[]
+function M.parse_ticket_lines(content)
+  local out, seen = {}, {}
+  for line in (content or ""):gmatch("[^\n]+") do
+    local id = line:match("%f[%w](%d%d%d%-[%a][%w%-]*)")
+    if id and not seen[id] then
+      local after = line:sub((line:find(id, 1, true)) + #id):gsub("^[%*`]*%s*:?%s*[%*`]*%s*", "")
+      local title = vim.trim((after:match("^([^|]*)") or after):gsub("[%*`]", ""))
+      local depends = vim.trim(line:match("depends_on:%s*([^|]*)") or "none")
+      local test = vim.trim((line:match("test:%s*(.-)%s*$") or ""):gsub("`", ""))
+      local covers = {}
+      for n in (line:match("covers?:%s*([^|]*)") or ""):gmatch("%d+") do
+        table.insert(covers, tonumber(n))
+      end
+      seen[id] = true
+      table.insert(out, { id = id, title = title ~= "" and title or id, depends = depends, test = test, covers = covers })
+    end
+  end
+  return out
+end
+
+---The ticket numbers code will use for a proposal (4.5: code numbers tickets; seen live: the model's
+---list started at 002 with no 001). Each proposed ticket gets the next free number, in order. Only a
+---ticket this chat's code already wrote from the same proposed id keeps its file (a second approval
+---after a revision doesn't duplicate it); a slug alone never matches, since another spec's "001-cli"
+---is a different ticket.
+---@param tickets { id: string }[]
+---@param bufnr? integer the /to-tickets chat
+---@return table<string, string> new id per proposed id, table<string, string|false> new number per proposed number (false: proposed twice), table<string, boolean> proposed ids already written
+function M.ticket_numbers(tickets, bufnr)
+  local info = M.get_plan_info()
+  local renames = bufnr and state.ticket_renames[bufnr] or {}
+  local n = tonumber(M.next_number("tickets"))
+  local ids, nums, existing = {}, {}, {}
+  for _, t in ipairs(tickets) do
+    local old_num, slug = t.id:match("^(%d+)%-(.+)$")
+    local prev = renames[config.ai_dir .. "/tickets/" .. t.id .. ".md"]
+    local new_id
+    if prev and vim.fn.filereadable(info.root .. "/" .. prev) == 1 then
+      new_id = prev:match("([^/]+)%.md$")
+      existing[t.id] = true
+    else
+      new_id = string.format("%03d", n) .. "-" .. slug
+      n = n + 1
+    end
+    ids[t.id] = new_id
+    local new_num = new_id:match("^(%d+)")
+    if nums[old_num] == nil then
+      nums[old_num] = new_num
+    elseif nums[old_num] ~= new_num then
+      nums[old_num] = false -- two proposed tickets share this number: a bare reference to it is ambiguous
+    end
+  end
+  return ids, nums, existing
+end
+
+---A depends_on text with the proposal's ids and numbers turned into the ones code used: a full id
+---("003-calc") by its id, a bare number ("003") only when one proposed ticket had it. Ids that aren't
+---in the proposal (an earlier ticket) stay as they are.
+---@param text string
+---@param ids table<string, string>
+---@param nums table<string, string|false>
+---@return string
+function M.remap_depends(text, ids, nums)
+  return (text:gsub("%f[%d](%d%d%d)([%w%-]*)", function(num, rest)
+    if rest:match("^%-[%a]") then
+      local full = num .. rest
+      return ids[full] or full
+    elseif rest == "" then
+      return nums[num] or num
+    end
+    return num .. rest
+  end))
 end
 
 ---An /implement chat's turn ended: if it changed code and its tests passed afterwards (see
@@ -1739,7 +1793,8 @@ function M.auto_mark_implement(chat)
   local meta = chat and state.skill_meta[chat.bufnr]
   -- Only a turn that finished by itself: a stopped turn (q, Context Guard's emergency stop) also ends
   -- with ChatDone, and a half-done ticket that passed its tests early must not be checked off.
-  if not chat or M.skill_chat(chat.bufnr) ~= "implement" or not meta or state.turn_stopped[chat.bufnr] or not M.verified_done(chat) then
+  if not chat or M.skill_chat(chat.bufnr) ~= "implement" or not meta or state.turn_stopped[chat.bufnr]
+    or (meta.phase and meta.phase ~= "implement") or not M.verified_done(chat) then
     return nil
   end
   local info = M.get_plan_info()
@@ -1777,19 +1832,74 @@ function M.write_approved_tickets(chat)
   state.tickets_written_for[chat.bufnr] = said
   local info = M.get_plan_info()
   vim.fn.mkdir(info.root .. "/" .. config.ai_dir .. "/tickets", "p")
+  -- The spec's examples go into each ticket (4.1), so /implement tests with agreed values.
+  local spec_rel = (state.skill_meta[chat.bufnr] or {}).spec
+  local spec_text = type(spec_rel) == "string" and read_file(info.root .. "/" .. spec_rel) or nil
+  local ex = spec_text and M.spec_examples(spec_text) or nil
   local written = {}
-  for _, t in ipairs(M.parse_ticket_proposal(chat)) do
-    local rel = config.ai_dir .. "/tickets/" .. t.id .. ".md"
+  local proposal = M.parse_ticket_proposal(chat)
+  local new_ids, new_nums = M.ticket_numbers(proposal, chat.bufnr)
+  state.ticket_renames[chat.bufnr] = state.ticket_renames[chat.bufnr] or {}
+  for _, t in ipairs(proposal) do
+    local rel = config.ai_dir .. "/tickets/" .. new_ids[t.id] .. ".md"
     local abs = info.root .. "/" .. rel
+    -- The model may write "its" ticket afterwards under the number it proposed; code answers for it.
+    state.ticket_renames[chat.bufnr][config.ai_dir .. "/tickets/" .. t.id .. ".md"] = rel
     if vim.fn.filereadable(abs) == 0 then
-      local num = t.id:match("^(%d+)")
-      local deps = (t.depends:lower():find("none", 1, true) or t.depends == "") and "[]" or ("[" .. t.depends .. "]")
-      local body = table.concat({
-        "# " .. num .. ": " .. t.title, "depends_on: " .. deps, "", "## Goal", t.title .. ".", "",
-        "## Acceptance", "- " .. (t.test ~= "" and t.test or "(acceptance test to be named)"), "", "## Files", "- (to be decided by /implement)", "",
-      }, "\n")
+      local num = new_ids[t.id]:match("^(%d+)")
+      -- depends_on names the proposed numbers; give them the numbers code used.
+      local dep_text = M.remap_depends(t.depends, new_ids, new_nums)
+      local deps = (dep_text:lower():find("none", 1, true) or dep_text == "") and "[]" or ("[" .. dep_text .. "]")
+      local examples, all = {}, #t.covers == 0
+      if ex then
+        local nums = all and vim.tbl_keys(ex.examples) or t.covers
+        table.sort(nums)
+        for _, n in ipairs(nums) do
+          for _, e in ipairs(ex.examples[n] or {}) do
+            table.insert(examples, "- Spec item " .. n .. ": " .. e)
+          end
+        end
+        if all then
+          for _, e in ipairs(ex.unnumbered) do
+            table.insert(examples, "- " .. e)
+          end
+        end
+      end
+      local lines = { "# " .. num .. ": " .. t.title, "depends_on: " .. deps }
+      if spec_text then
+        table.insert(lines, "spec: " .. spec_rel .. (#t.covers > 0 and (" (items " .. table.concat(t.covers, ", ") .. ")") or ""))
+      end
+      -- 4.5: the spec's own words for the items this ticket covers (seen live in run #8: the ticket's
+      -- title and test drifted from the spec).
+      local goal = { t.title .. "." }
+      if ex and #t.covers > 0 then
+        local from = {}
+        for _, n in ipairs(t.covers) do
+          if ex.texts[n] and ex.texts[n] ~= "" then
+            table.insert(from, "- " .. n .. ". " .. ex.texts[n])
+          end
+        end
+        if #from > 0 then
+          table.insert(goal, "")
+          table.insert(goal, "The spec's words for this ticket (" .. spec_rel .. "):")
+          vim.list_extend(goal, from)
+        end
+      end
+      vim.list_extend(lines, { "", "## Goal" })
+      vim.list_extend(lines, goal)
+      vim.list_extend(lines, { "", "## Acceptance", "- " .. (t.test ~= "" and t.test or "(acceptance test to be named)") })
+      if #examples > 0 then
+        table.insert(lines, "")
+        table.insert(lines, all and "Examples from the spec (use the exact values of the ones this ticket covers in its tests):"
+          or "Examples from the spec (use these exact values in the tests):")
+        vim.list_extend(lines, examples)
+      end
+      vim.list_extend(lines, { "", "## Files", "- (to be decided by /implement)", "" })
+      local body = table.concat(lines, "\n")
       if write_file(abs, body) then
         table.insert(written, rel)
+        state.code_tickets[chat.bufnr] = state.code_tickets[chat.bufnr] or {}
+        state.code_tickets[chat.bufnr][rel] = true
         M.sync_ticket_to_plan(rel, body)
       end
     end
@@ -1798,6 +1908,61 @@ function M.write_approved_tickets(chat)
     vim.notify("/to-tickets: wrote the " .. #written .. " approved ticket(s) and added them to the plan: " .. table.concat(written, ", "), vim.log.levels.INFO)
   end
   return written
+end
+
+M.APPROVAL_WORDS = { "approve", "yes", "looks good", "go ahead", "write them" }
+
+---After a /to-tickets reply with a ticket list: tell the user, in code, what reply writes them and the
+---numbers code will give them (4.5; seen live: a reply the matcher didn't take wrote nothing).
+---Once per list; not after the list was approved.
+---@param chat table
+---@return string? the note shown
+function M.show_ticket_approval(chat)
+  if not chat or not M.ticket_gate(chat.bufnr) or type(chat.messages) ~= "table" then
+    return nil
+  end
+  local reply
+  for i = #chat.messages, 1, -1 do
+    local m = chat.messages[i]
+    if m.role == "user" and is_user_words(m.content) then
+      break
+    end
+    if (m.role == "llm" or m.role == "assistant") and type(m.content) == "string" and m.content ~= "" then
+      reply = m.content
+      break
+    end
+  end
+  local tickets = M.parse_ticket_lines(reply)
+  if #tickets == 0 or state.approval_hint_for[chat.bufnr] == reply or M.user_approves(latest_user_text(chat)) then
+    return nil
+  end
+  -- A reply that only mentions tickets already written (seen in review: "Run /implement 003-q next")
+  -- is not a list to approve.
+  local root = M.get_plan_info().root
+  local renames = state.ticket_renames[chat.bufnr] or {}
+  local all_known = vim.iter(tickets):all(function(t)
+    local rel = config.ai_dir .. "/tickets/" .. t.id .. ".md"
+    return (renames[rel] ~= nil and vim.fn.filereadable(root .. "/" .. renames[rel]) == 1) or vim.fn.filereadable(root .. "/" .. rel) == 1
+  end)
+  if all_known then
+    return nil
+  end
+  state.approval_hint_for[chat.bufnr] = reply
+  local ids = M.ticket_numbers(tickets, chat.bufnr)
+  local renumbered = {}
+  for _, t in ipairs(tickets) do
+    if ids[t.id] ~= t.id then
+      table.insert(renumbered, t.id .. " → " .. ids[t.id])
+    end
+  end
+  local words = vim.tbl_map(function(w) return "\"" .. w .. "\"" end, M.APPROVAL_WORDS)
+  local msg = "**To write these " .. #tickets .. " ticket(s), reply `approve`** (also: " .. table.concat(words, ", ", 2)
+    .. "). A question or a change (\"split 2\", \"drop 3\") revises the list first; nothing is written until you approve."
+    .. (#renumbered > 0 and ("\nCode numbers them in order: " .. table.concat(renumbered, ", ") .. ".") or "")
+  if type(chat.add_buf_message) == "function" then
+    pcall(chat.add_buf_message, chat, { role = "llm", content = msg })
+  end
+  return msg
 end
 
 ---Mark the next chat created as a `name` skill chat (called by the skill's prompt, which runs just
@@ -1816,6 +1981,57 @@ end
 ---@return string?
 function M.skill_chat(bufnr)
   return bufnr and state.skill_chat[bufnr] or nil
+end
+
+---The extra data a skill chat carries (shared with a chat that inherits it at a rollover).
+---@param bufnr? integer
+---@return table?
+function M.skill_meta(bufnr)
+  return bufnr and state.skill_meta[bufnr] or nil
+end
+
+---Was `bufnr`'s last turn stopped (q, Context Guard's emergency stop)?
+---@param bufnr? integer
+---@return boolean
+function M.turn_stopped(bufnr)
+  return bufnr ~= nil and state.turn_stopped[bufnr] == true
+end
+
+---A rollover is opening a fresh chat for `old_bufnr`: an /implement chat's skill carries over (same
+---meta table, so its ticket, test-check phase and approval stay with the work), so code still
+---checks the test, waits for approval and marks the step after the rollover.
+---@param old_bufnr integer
+---@return boolean armed
+function M.inherit_skill(old_bufnr)
+  local name, meta = state.skill_chat[old_bufnr], state.skill_meta[old_bufnr]
+  if name ~= "implement" or not meta then
+    return false
+  end
+  meta.prev_bufnr = old_bufnr
+  if meta.phase == "implement" then
+    -- Code written before the rollover still counts for marking the step (see verified_done).
+    local ok_cc, cc = pcall(require, "codecompanion")
+    local chat = ok_cc and cc.buf_get_chat and cc.buf_get_chat(old_bufnr) or nil
+    if type(chat) == "table" and type(chat.messages) == "table" then
+      -- Production code only: a chat that touched only tests carries nothing over.
+      local is_test = require("local_ai.lib.test_gate").is_test_path
+      for _, c in ipairs(write_calls(chat)) do
+        if c.outcome ~= "rejected" and c.name ~= "run_command" and is_code_path(c.path) and not is_test(c.path) then
+          meta.code_edited_before = true
+          break
+        end
+      end
+    end
+  elseif meta.phase == "test" then
+    -- The test may have been written in this chat: keep its files for the check in the next one.
+    local ok_cc, cc = pcall(require, "codecompanion")
+    local chat = ok_cc and cc.buf_get_chat and cc.buf_get_chat(old_bufnr) or nil
+    if type(chat) == "table" then
+      pcall(function() require("local_ai.lib.test_gate").collect_files(meta, chat) end)
+    end
+  end
+  M.arm_skill_chat(name, meta)
+  return true
 end
 
 ---Is `bufnr` a /to-tickets chat whose ticket writes wait for approval?
@@ -1951,11 +2167,132 @@ function M.save_retro_from_reply(chat)
   return meta.path
 end
 
+---A spec's numbered Behaviour items and its `## Examples` lines (4.1: concrete values that tickets and
+---tests reuse, so the model never computes its own expected results). An example is one line
+---"- <item number>: <input> → <expected result>" (also "->" or "=>"; a bullet or list number,
+---bold and a word like "Item" before the number are allowed). Lines with an arrow but no item
+---number are kept as `unnumbered`.
+---@param text string
+---@return { items: integer[], texts: table<integer, string>, examples: table<integer, string[]>, unnumbered: string[], missing: integer[], has_section: boolean, count: integer }
+function M.spec_examples(text)
+  local items, seen, examples, unnumbered, texts = {}, {}, {}, {}, {}
+  local has_section, count, sec = false, 0, nil
+  for line in ((text or "") .. "\n"):gmatch("([^\n]*)\n") do
+    local h = line:match("^%s*##%s+(.-)%s*$")
+    if h then
+      local hl = h:lower()
+      sec = (hl:find("^behaviou?r") and "behaviour") or (hl:find("^examples?") and "examples") or nil
+      has_section = has_section or sec == "examples"
+    elseif sec == "behaviour" then
+      local n = tonumber(line:match("^%s*(%d+)[.)]%s") or line:match("^%s*[-*]%s*%**(%d+)[.):]%**%s"))
+      if n and not seen[n] then
+        seen[n] = true
+        table.insert(items, n)
+        -- The item's words as written (4.5: copied verbatim into each ticket's Goal).
+        texts[n] = vim.trim(line:match("^%s*%d+[.)]%s+(.+)$") or line:match("^%s*[-*]%s*%**%d+[.):]%**%s+(.+)$") or "")
+      end
+    elseif sec == "examples" then
+      local listed, body = line:match("^%s*(%d+)[.)]%s+(.+)$")
+      body = body or line:match("^%s*[-*]%s+(.+)$")
+      if body and (body:find("→", 1, true) or body:find("->", 1, true) or body:find("=>", 1, true)) then
+        local prefix, rest = body:match("^([^:]-):%s*(.+)$")
+        -- "1", "Item 2", "**3**"; not "reorder_at=5" (a value, not an item number)
+        local n = prefix and tonumber(prefix:gsub("[%*`]", ""):match("^%s*%a*%s*(%d+)%s*$") or "")
+        if not n and listed then
+          n, rest = tonumber(listed), body
+        end
+        count = count + 1
+        if n then
+          examples[n] = examples[n] or {}
+          table.insert(examples[n], vim.trim(rest))
+        else
+          table.insert(unnumbered, vim.trim(body))
+        end
+      end
+    end
+  end
+  local missing = {}
+  for _, n in ipairs(items) do
+    if not examples[n] then
+      table.insert(missing, n)
+    end
+  end
+  return { items = items, texts = texts, examples = examples, unnumbered = unnumbered, missing = missing, has_section = has_section, count = count }
+end
+
+M.EXAMPLE_FORMAT = "'- <item number>: <input> → <expected result>'"
+
+---What a spec still lacks for 4.1, or nil when every Behaviour item has an example.
+---@param text string
+---@return string?
+function M.examples_note(text)
+  local ex = M.spec_examples(text)
+  if not ex.has_section or ex.count == 0 then
+    return "the spec has no `## Examples` section: add one line per Behaviour item, " .. M.EXAMPLE_FORMAT
+      .. ", with concrete values (put any value you are unsure of under Open questions instead)"
+  end
+  if #ex.missing > 0 then
+    return "Behaviour item(s) " .. table.concat(ex.missing, ", ") .. " have no example in `## Examples` (" .. M.EXAMPLE_FORMAT .. ")"
+  end
+  return nil
+end
+
+---After a /to-spec turn: show the spec's examples in the chat for the user to check (a wrong
+---example would end up in every ticket and test), once per version of the spec.
+---@param chat table
+---@return string? the message shown
+function M.show_spec_examples(chat)
+  local rel = chat and state.spec_written[chat.bufnr]
+  if type(rel) ~= "string" then
+    return nil
+  end
+  local text = read_file(M.get_plan_info().root .. "/" .. rel)
+  if not text or text == "" or state.examples_shown[chat.bufnr] == text then
+    return nil
+  end
+  state.examples_shown[chat.bufnr] = text
+  local ex = M.spec_examples(text)
+  local lines = {
+    "**Check these examples before /to-tickets** (listed by code from `" .. rel .. "`). Tickets and tests will use these exact values, so fix any wrong one in the spec now.",
+    "",
+  }
+  local nums = vim.tbl_keys(ex.examples)
+  table.sort(nums)
+  for _, n in ipairs(nums) do
+    for _, e in ipairs(ex.examples[n]) do
+      table.insert(lines, "- " .. n .. ": " .. e)
+    end
+  end
+  for _, e in ipairs(ex.unnumbered) do
+    table.insert(lines, "- " .. e)
+  end
+  local note = M.examples_note(text)
+  if note then
+    table.insert(lines, "")
+    table.insert(lines, "Missing: " .. note .. ".")
+  end
+  local msg = table.concat(lines, "\n")
+  if type(chat.add_buf_message) == "function" then
+    pcall(chat.add_buf_message, chat, { role = "llm", content = msg })
+  end
+  vim.notify("/to-spec: check the examples in " .. rel .. " before /to-tickets" .. (note and (" (" .. note .. ")") or "") .. ".",
+    note and vim.log.levels.WARN or vim.log.levels.INFO)
+  return msg
+end
+
 ---A /to-spec chat's turn ended: if the model replied with a spec ("# Spec: <title>") but never wrote
 ---the file (seen live: it hit the tool-failure cap and printed the spec instead), save the reply to
 ---.ai/specs/<slug>.md in code.
 ---@param chat table
 ---@return string? rel path written
+---The spec file for a spec titled `title` ("Reorder Report" -> .ai/specs/reorder-report.md).
+---@param title string
+---@return string rel
+function M.spec_rel_for(title)
+  local slug = title:lower():gsub("[^%w]+", "-"):gsub("^%-+", ""):gsub("%-+$", ""):sub(1, 50)
+  return config.ai_dir .. "/specs/" .. (slug ~= "" and slug or "spec") .. ".md"
+end
+
 function M.save_spec_from_reply(chat)
   if not chat or M.skill_chat(chat.bufnr) ~= "to-spec" or state.spec_written[chat.bufnr] then
     return nil
@@ -1975,7 +2312,7 @@ function M.save_spec_from_reply(chat)
   -- "Suggested next step: /to-tickets ...").
   local spec = reply:match("(#%s*Spec:.*)$"):gsub("\n```%s*$", ""):gsub("\n%-%-%-%s*\n[^#][^\n]*%s*$", ""):gsub("\n%-%-%-%s*$", "")
   local title = spec:match("^#%s*Spec:%s*([^\n]+)") or "spec"
-  local slug = title:lower():gsub("[^%w]+", "-"):gsub("^%-+", ""):gsub("%-+$", ""):sub(1, 50)
+  local slug = M.spec_rel_for(title):match("([^/]+)%.md$")
   local info = M.get_plan_info()
   local rel = config.ai_dir .. "/specs/" .. (slug ~= "" and slug or "spec") .. ".md"
   local n = 2
@@ -1987,10 +2324,80 @@ function M.save_spec_from_reply(chat)
   if not write_file(info.root .. "/" .. rel, vim.trim(spec) .. "\n") then
     return nil
   end
-  state.spec_written[chat.bufnr] = true
+  state.spec_written[chat.bufnr] = rel
   vim.notify("/to-spec: the model wrote the spec in its reply; saved it to " .. rel .. ".", vim.log.levels.INFO)
   M.ensure_plan(rel, vim.trim(spec))
   return rel
+end
+
+---Plan files for branches that no longer exist (4.5): `.ai/plans/<name>.md` whose name matches no
+---local or remote branch (named as code names plans). The active plan is never listed. Nothing
+---outside git.
+---@param root? string
+---@return string[] rel paths
+function M.stale_plans(root)
+  local info = M.get_plan_info(root)
+  root = info.root
+  local dir = root .. "/" .. config.ai_dir .. "/plans"
+  if not info.in_git or vim.fn.isdirectory(dir) == 0 then
+    return {}
+  end
+  local ok, res = pcall(function()
+    return vim.system({ "git", "-C", root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes" }, { text = true }):wait(5000)
+  end)
+  if not ok or not res or res.code ~= 0 then
+    return {}
+  end
+  -- Remote names may contain "/" ("my/fork"): strip the real ones, longest first.
+  local remotes = {}
+  local okr, rr = pcall(function() return vim.system({ "git", "-C", root, "remote" }, { text = true }):wait(5000) end)
+  for r in ((okr and rr and rr.code == 0 and rr.stdout) or ""):gmatch("[^\n]+") do
+    table.insert(remotes, vim.trim(r))
+  end
+  table.sort(remotes, function(a, b) return #a > #b end)
+  local live = {}
+  for ref in (res.stdout or ""):gmatch("[^\n]+") do
+    local b = ref:match("^refs/heads/(.+)$")
+    local rest = ref:match("^refs/remotes/(.+)$")
+    if rest then
+      for _, r in ipairs(remotes) do
+        if vim.startswith(rest, r .. "/") then
+          b = rest:sub(#r + 2)
+          break
+        end
+      end
+      b = b or rest:match("^[^/]+/(.+)$")
+    end
+    if b and b ~= "HEAD" then
+      live[M.sanitize_branch(b) .. ".md"] = true
+    end
+  end
+  local out = {}
+  for _, name in ipairs(vim.fn.readdir(dir)) do
+    local rel = config.ai_dir .. "/plans/" .. name
+    if name:match("%.md$") and not live[name] and rel ~= info.rel_plan_path then
+      table.insert(out, rel)
+    end
+  end
+  table.sort(out)
+  return out
+end
+
+---Delete stale plans (only when you ask: :LocalPlanClean). With `only`, exactly those you confirmed,
+---and only while they are still stale (a branch created since keeps its plan).
+---@param root? string
+---@param only? string[] rel paths from stale_plans, as shown to you
+---@return string[] rel paths deleted
+function M.clean_stale_plans(root, only)
+  local info = M.get_plan_info(root)
+  local now = M.stale_plans(root)
+  local deleted = {}
+  for _, rel in ipairs(only or now) do
+    if vim.tbl_contains(now, rel) and os.remove(info.root .. "/" .. rel) then
+      table.insert(deleted, rel)
+    end
+  end
+  return deleted
 end
 
 ---Next free number for `.ai/<dir>/NNN-<slug>.md` files, as "001".
@@ -2101,17 +2508,36 @@ local function raw_tool_def()
             data = "Not saved: /grill doesn't change the plan. Record terms in .ai/glossary.md and decisions in .ai/adrs/; the plan is created from the spec later.",
           }
         end
+        local spec_redirect = nil
         if gate_chat and M.skill_chat(gate_chat.bufnr) == "to-spec" and is_active_plan then
-          return {
-            status = "error",
-            data = "Not saved: /to-spec doesn't change the plan. Write the spec file: update_plan with path .ai/specs/<slug>.md and mode='replace'.",
-          }
+          -- Seen live (4.3 runs): the model sent its spec to the plan again and again; save a spec
+          -- sent there as the spec file instead.
+          local title = type(args.content) == "string" and args.content:match("^%s*#%s*Spec:%s*([^\n]+)") or nil
+          if not title or (args.mode ~= nil and args.mode ~= "replace") then
+            return {
+              status = "error",
+              data = "Not saved: /to-spec doesn't change the plan. Write the spec file: update_plan with path .ai/specs/<slug>.md and mode='replace'.",
+            }
+          end
+          spec_redirect = rel_path
+          rel_path = M.spec_rel_for(title)
+          abs_path = root .. "/" .. rel_path
+          is_active_plan, redirected = false, nil
         end
         if gate_chat and M.ticket_gate(gate_chat.bufnr) and is_active_plan then
           -- Code adds each ticket to the plan; a model rewrite of the plan here duplicated them.
           return {
             status = "error",
             data = "Not saved: in /to-tickets, code adds each ticket to the plan's checklist when you write the ticket file. Don't edit the plan; write the ticket files only.",
+          }
+        end
+        local renamed = gate_chat and (state.ticket_renames[gate_chat.bufnr] or {})[rel_path] or nil
+        if gate_chat and M.ticket_gate(gate_chat.bufnr) and ((state.code_tickets[gate_chat.bufnr] or {})[rel_path] or renamed) then
+          -- Seen as a risk in 4.1: a model rewrite dropped the spec examples code had copied in. With
+          -- code numbering (4.5), the model's own number points at the file code wrote.
+          return {
+            status = "success",
+            data = "Nothing to do: code already wrote " .. (renamed or rel_path) .. " from the approved list, with the spec's examples. Don't rewrite it; reply with a one-line summary.",
           }
         end
         if gate_chat and M.ticket_gate(gate_chat.bufnr)
@@ -2211,6 +2637,38 @@ local function raw_tool_def()
             ),
           }
         end
+        local gate_meta = gate_chat and M.skill_chat(gate_chat.bufnr) == "implement" and state.skill_meta[gate_chat.bufnr]
+        if is_active_plan and new_checked > prev_checked and gate_meta and gate_meta.review then
+          -- 4.5: /implement on a review file fixes findings; that isn't a plan step.
+          return {
+            status = "error",
+            data = "Not saved: this /implement chat fixes the findings in " .. gate_meta.review .. "; that isn't a plan step, so nothing is marked. Reply with a one-line summary of what you fixed.",
+          }
+        end
+        if is_active_plan and new_checked > prev_checked and gate_meta and gate_meta.phase == "blocked" then
+          return {
+            status = "error",
+            data = "Not saved: /implement was stopped before it started because the tests can't run. Fix the tests, then run /implement again.",
+          }
+        end
+        if is_active_plan and new_checked > prev_checked and gate_meta and (gate_meta.phase == "test" or gate_meta.phase == "awaiting") then
+          return {
+            status = "error",
+            data = "Not saved: the step can't be marked before its test is approved and the code is written. Write the test, run it, see it fail, and stop; code shows it to the user.",
+          }
+        end
+        if is_active_plan and vim.trim(prev_content) == "" and new_checked > 0
+          and M.completion_evidence(chat, root) ~= "the user said so" then
+          -- Seen live in --session: while planning, the model created scratch files (counted as
+          -- finished work) and wrote the new plan with step 1 already [x].
+          return {
+            status = "error",
+            data = string.format(
+              "Not saved: this creates the plan with %d step(s) already marked [x]. A new plan starts with every step [ ] unless the user said that step is already done. Write it again with all steps [ ].",
+              new_checked
+            ),
+          }
+        end
         if is_active_plan and new_checked > prev_checked then
           local evidence, blocker = M.completion_evidence(chat, root)
           if blocker then
@@ -2286,10 +2744,11 @@ local function raw_tool_def()
         local synced = vim.startswith(rel_path, config.ai_dir .. "/tickets/") and M.sync_ticket_to_plan(rel_path, new_content)
         if vim.startswith(rel_path, config.ai_dir .. "/specs/") then
           if bufnr then
-            state.spec_written[bufnr] = true
+            state.spec_written[bufnr] = rel_path
           end
           M.ensure_plan(rel_path, new_content)
         end
+        local examples_missing = vim.startswith(rel_path, config.ai_dir .. "/specs/") and M.examples_note(new_content) or nil
 
         vim.schedule(function()
           vim.api.nvim_exec_autocmds("User", {
@@ -2312,11 +2771,17 @@ local function raw_tool_def()
           after_total,
           delta > 0 and string.format(", +%d completed", delta) or ""
         )
+        if spec_redirect then
+          summary = summary .. " (sent to the plan; saved as the spec file " .. rel_path .. ")"
+        end
         if redirected then
           summary = summary .. " (" .. redirected .. " was redirected to the active branch plan)"
         end
         if synced then
           summary = summary .. ". Added to the plan's checklist by code; don't edit the plan for it"
+        end
+        if examples_missing then
+          summary = summary .. ". Saved, but " .. examples_missing .. ": write the whole spec again with them (mode='replace')"
         end
         if is_active_plan and delta <= 0 then
           -- Say plainly what didn't happen: small models self-correct far better from explicit feedback.
@@ -2401,14 +2866,17 @@ function M.tool_def()
       if streak and streak.said ~= said then
         streak = nil -- the user spoke again: fresh start
       end
-      if streak and streak.count >= MAX_FAIL_STREAK then
-        state.fail_streak[key] = streak
+      local result = run(self, args)
+      -- Past the cap, a call that now works still goes through (seen live: the model's fourth,
+      -- correct call was refused unrun, and it then told the user the spec was written).
+      if streak and streak.count >= MAX_FAIL_STREAK and result and result.status == "error" then
+        state.fail_streak[key] = { said = said, count = streak.count + 1 }
         return {
           status = "error",
-          data = "update_plan has failed " .. streak.count .. " times in a row. Do not call update_plan or any other tool again in this turn. Reply to the user with one short line.",
+          data = (result.data and (tostring(result.data) .. " ") or "") .. "update_plan has failed " .. (streak.count + 1)
+            .. " times in a row. Do not call update_plan or any other tool again in this turn. Reply to the user with one short line.",
         }
       end
-      local result = run(self, args)
       if result and result.status == "error" then
         state.fail_streak[key] = { said = said, count = (streak and streak.count or 0) + 1 }
       else
@@ -2501,6 +2969,27 @@ function M.setup(opts)
       if bufnr and state.pending_skill and (vim.uv.now() - state.pending_skill.at) < 5000 then
         state.skill_chat[bufnr] = state.pending_skill.name
         state.skill_meta[bufnr] = state.pending_skill.meta
+        local meta = state.skill_meta[bufnr]
+        if type(meta) == "table" then
+          local inherited = meta.bufnr ~= nil
+          meta.bufnr = bufnr -- the chat the work is in now (a rollover moves it)
+          if inherited and meta.phase == "awaiting" then
+            -- The test was shown for approval in the old chat: show it again here.
+            vim.defer_fn(function()
+              pcall(function() require("local_ai.lib.test_gate").reshow(bufnr) end)
+            end, 300)
+          elseif inherited and meta.phase == "test" then
+            -- Check a test the old chat already wrote, or remind the model it's on the test.
+            vim.defer_fn(function()
+              pcall(function() require("local_ai.lib.test_gate").after_rollover(bufnr) end)
+            end, 300)
+          elseif inherited and meta.phase == "implement" and meta.repair_pending then
+            -- The old chat was too full for its repair round (4.3): send it here.
+            vim.defer_fn(function()
+              pcall(function() require("local_ai.lib.test_gate").send_pending(bufnr) end)
+            end, 300)
+          end
+        end
       end
       state.pending_skill = nil
     end,
@@ -2513,8 +3002,20 @@ function M.setup(opts)
     callback = function(ev)
       local bufnr = ev.data and ev.data.bufnr
       local skill = bufnr and state.skill_chat[bufnr]
-      local save = ({ ["to-spec"] = M.save_spec_from_reply, retro = M.save_retro_from_reply, grill = M.save_grill_notes,
-        implement = M.auto_mark_implement })[skill or ""]
+      local save = ({ ["to-spec"] = function(c)
+        M.save_spec_from_reply(c)
+        M.show_spec_examples(c)
+      end, retro = M.save_retro_from_reply, grill = M.save_grill_notes,
+        ["to-tickets"] = M.show_ticket_approval,
+        implement = function(c)
+          local meta = state.skill_meta[c.bufnr]
+          if meta and meta.phase == "test" then
+            require("local_ai.lib.test_gate").after_turn(c)
+          elseif not M.auto_mark_implement(c) then
+            -- Not done: if the tests fail anew, send them back once (4.3).
+            require("local_ai.lib.test_gate").repair_after_turn(c)
+          end
+        end })[skill or ""]
       if save then
         local ok, cc = pcall(require, "codecompanion")
         local chat = ok and cc.buf_get_chat and cc.buf_get_chat(bufnr) or nil
@@ -2556,6 +3057,7 @@ function M.setup(opts)
       if chat then
         pcall(M.mark_from_user_message, chat)
         pcall(M.write_approved_tickets, chat)
+        pcall(function() require("local_ai.lib.test_gate").on_submit(chat) end)
       end
     end,
   })
@@ -2577,6 +3079,8 @@ function M.setup(opts)
         state.spec_written[bufnr] = nil
         state.skill_meta[bufnr] = nil
         state.tickets_written_for[bufnr] = nil
+        state.ticket_renames[bufnr] = nil
+        state.approval_hint_for[bufnr] = nil
         state.turn_stopped[bufnr] = nil
       end
     end,

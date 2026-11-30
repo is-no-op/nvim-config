@@ -39,7 +39,15 @@ local r = cmd(chat(), { mode = 'replace', content = 'just text' })
 check('missing sections refused', r.status == 'error' and r.data:find('missing') and r.data:find('## Goal'), r)
 check('nothing written', rd(plan) == nil)
 r = cmd(chat(), { mode = 'replace', content = GOOD_X })
-check('create with [x] and no evidence refused', r.status == 'error' and r.data:find('no finished work'), r)
+check('create with [x] and no evidence refused', r.status == 'error' and r.data:find('A new plan starts with every step [ ]', 1, true), r)
+-- 4.6 (seen live in --session): scratch files created while planning are not a reason to start the plan with a step done.
+local SCRATCH = { { role = 'llm', content = '', tools = { calls = { { id = 'c1', ['function'] = { name = 'create_file', arguments = '{"filepath":"run_test.py"}' } } } } },
+  { role = 'tool', tools = { call_id = 'c1', id = 'c1', name = 'create_file' }, content = 'Created run_test.py' } }
+r = cmd(chat(SCRATCH), { mode = 'replace', content = GOOD_X })
+check('create with [x] refused even after the chat created files', r.status == 'error' and r.data:find('A new plan starts with every step [ ]', 1, true) and rd(plan) == nil, r)
+r = cmd(chat({ { role = 'user', content = 'I already finished step 1 myself; make the plan.' } }), { mode = 'replace', content = GOOD_X })
+check('create with [x] allowed when the user said it is done', r.status == 'success' and ps.checklist_items(rd(plan) or '')[1].checked, r)
+os.remove(plan)
 r = cmd(chat(), { mode = 'replace', path = '.ai/plans/default.md', content = GOOD })
 check('wrong plan path redirected', r.status == 'success' and r.data:find('redirected'), r)
 check('redirect wrote active plan', rd(plan) ~= nil)
@@ -156,7 +164,14 @@ check('a new failure still blocks [x], and is named', r.status == 'error' and r.
 r = cmd(calls_chat({ { 'edit_file', 'greet.py', 'Edited greet.py' }, { 'run_command', 'python3 -m unittest -v', OLD } }), { mode = 'check_step', step_match = '1' })
 check('without a test run before the first edit, any failure blocks', r.status == 'error', r)
 local fs, fn = ps._test_failures('FAIL: a (x)\nERROR: b (y)\nFAILED tests/t.py::c - boom\n--- FAIL: TestD (0.00s)\nnot ok 4 - e works\nFAILED (failures=1, errors=1)')
-check('failure parser: unittest, pytest, go, TAP; not the summary line', fn == 5 and fs.a and fs.b and fs['tests/t.py::c'] and fs.TestD and fs['e works'], fs)
+check('failure parser: unittest, pytest, go, TAP; not the summary line', fn == 5 and fs['a (x)'] and fs['b (y)'] and fs['tests/t.py::c'] and fs.TestD and fs['e works'], fs)
+local fq = ps._test_failures('FAIL: test_empty (tests.test_a.T.test_empty)\nFAIL: test_empty (tests.test_b.T.test_empty)\nFAIL: bare')
+check('failure parser: unittest names keep their module (same method name in two files)', fq['test_empty (tests.test_a.T.test_empty)'] and fq['test_empty (tests.test_b.T.test_empty)'] and fq.bare, fq)
+check('a hidden user-role context message (a watched file\'s diff) is not typed by the user',
+  not ps._is_typed_message({ role = 'user', content = '<attachment filepath="a.py">The file `a.py` has been modified.</attachment>', opts = { visible = false }, context = { id = 'w' } })
+  and ps._is_typed_message({ role = 'user', content = 'approve', opts = { visible = true } }))
+check('latest user text skips hidden context messages', ps._latest_user_text({ messages = { { role = 'user', content = 'approve' },
+  { role = 'user', content = '<attachment>The file changed</attachment>', opts = { visible = false }, context = { id = 'w' } } } }) == 'approve')
 
 vim.fn.delete(root .. '/tests', 'rf')
 reset_plan()
@@ -442,11 +457,16 @@ for i = 1, 3 do
   r = cmd(loopchat, { mode = 'check_step' })
   check('failing call ' .. i .. ' returns its own error', r.status == 'error' and r.data:find('Nothing to update'), r)
 end
+r = cmd(loopchat, { mode = 'check_step' })
+check('a 4th failing call gets its error plus the stop note', r.status == 'error' and r.data:find('Nothing to update') and r.data:find('failed 4 times in a row', 1, true), r)
 r = cmd(loopchat, { mode = 'check_step', handoff = 'A valid handoff.' })
-check('4th call after 3 failures is refused without running', r.status == 'error' and r.data:find('failed 3 times') and not rd(plan):find('A valid handoff', 1, true), r)
+check('past the cap, a call that works is still run (4.3 runs: a correct call was refused unrun)', r.status == 'success' and rd(plan):find('A valid handoff', 1, true) ~= nil, r)
+for _ = 1, 4 do cmd(loopchat, { mode = 'check_step' }) end
 table.insert(loopchat.chat.messages, { role = 'user', content = 'Try again please.' })
-r = cmd(loopchat, { mode = 'check_step', handoff = 'A valid handoff.' })
-check('a new user message lifts the cap', r.status == 'success', r)
+r = cmd(loopchat, { mode = 'check_step' })
+check('a new user message lifts the cap (its own error, no stop note)', r.status == 'error' and not r.data:find('times in a row', 1, true), r)
+r = cmd(loopchat, { mode = 'check_step', handoff = 'A valid handoff again.' })
+check('... and the next valid call works', r.status == 'success', r)
 for _ = 1, 2 do cmd(loopchat, { mode = 'check_step' }) end
 r = cmd(loopchat, { mode = 'check_step', handoff = 'Second valid handoff.' })
 check('a success in between resets the count', r.status == 'success', r)
@@ -521,5 +541,222 @@ check('set_handoff points Active step at the first unfinished step', ps._field_v
 local hc = { chat = { bufnr = 61, messages = { { role = 'user', content = 'step 2 is finished' }, { role = 'user', content = '[Context Guard: manual handoff]\nhand off' } } } }
 r = cmd(hc, { mode = 'check_step', step_match = '2' })
 check('handoff turn may mark a step without passing a handoff', r.status == 'success', r)
+-- ---- 4.5: plans for branches that no longer exist (listed; deleted only on request) ----
+do
+  local pd = root .. '/.ai/plans/'
+  local function touch(name) local f = io.open(pd .. name, 'w'); f:write('# Plan: x\n'); f:close() end
+  touch('old-branch.md'); touch('feat-bar.md'); touch('feat-remote.md'); touch('notes.txt')
+  vim.fn.system({ 'git', 'branch', 'feat/bar' })
+  vim.fn.system({ 'git', 'update-ref', 'refs/remotes/origin/feat/remote', 'HEAD' })
+  local stale = ps.stale_plans()
+  check('stale plans: a plan whose branch is gone', vim.tbl_contains(stale, '.ai/plans/old-branch.md'), stale)
+  check('stale plans: a local branch keeps its plan', not vim.tbl_contains(stale, '.ai/plans/feat-bar.md'), stale)
+  check('stale plans: a branch only on the remote keeps its plan', not vim.tbl_contains(stale, '.ai/plans/feat-remote.md'), stale)
+  check('stale plans: never the active plan, never other files', not vim.tbl_contains(stale, '.ai/plans/feat-foo.md') and not vim.tbl_contains(stale, '.ai/plans/notes.txt') and not vim.tbl_contains(stale, '.ai/plans/evil'), stale)
+  check('stale plans: listing deletes nothing', vim.fn.filereadable(pd .. 'old-branch.md') == 1)
+  local deleted = ps.clean_stale_plans()
+  check('stale plans: cleaning deletes only the stale ones', vim.deep_equal(deleted, { '.ai/plans/old-branch.md' }) and vim.fn.filereadable(pd .. 'old-branch.md') == 0
+    and vim.fn.filereadable(pd .. 'feat-bar.md') == 1 and vim.fn.filereadable(plan) == 1, deleted)
+  -- A remote whose name has a slash; the plan for its branch is not stale.
+  vim.fn.system({ 'git', 'remote', 'add', 'my/fork', '/nonexistent' })
+  vim.fn.system({ 'git', 'update-ref', 'refs/remotes/my/fork/topic', 'HEAD' })
+  touch('topic.md')
+  check('stale plans: a remote name with a slash', not vim.tbl_contains(ps.stale_plans(), '.ai/plans/topic.md'), ps.stale_plans())
+  -- Only what you confirmed is deleted, and only while still stale.
+  touch('gone1.md'); touch('gone2.md')
+  local confirmed = { '.ai/plans/gone1.md', '.ai/plans/feat-bar.md' }
+  local del2 = ps.clean_stale_plans(nil, confirmed)
+  check('stale plans: cleaning deletes exactly the confirmed list, still stale', vim.deep_equal(del2, { '.ai/plans/gone1.md' }) and vim.fn.filereadable(pd .. 'gone2.md') == 1 and vim.fn.filereadable(pd .. 'feat-bar.md') == 1, del2)
+  os.remove(pd .. 'gone2.md'); os.remove(pd .. 'topic.md')
+  -- Detached HEAD: its own plan is the active one, never stale.
+  vim.fn.system({ 'git', 'checkout', '-q', '--detach' })
+  local dinfo = ps.get_plan_info()
+  local df = io.open(dinfo.plan_path, 'w'); df:write('# Plan: d\n'); df:close()
+  check('stale plans: the active plan on a detached HEAD is not listed', not vim.tbl_contains(ps.stale_plans(), dinfo.rel_plan_path), { ps.stale_plans(), dinfo.rel_plan_path })
+  vim.fn.system({ 'git', 'checkout', '-q', 'feat/foo' })
+  os.remove(dinfo.plan_path)
+  vim.fn.system({ 'git', 'branch', '-D', 'feat/bar' })
+  check('stale plans: a deleted branch makes its plan stale', vim.tbl_contains(ps.stale_plans(), '.ai/plans/feat-bar.md'))
+  local o2 = vim.fn.tempname(); vim.fn.mkdir(o2 .. '/.ai/plans', 'p'); vim.cmd.cd(o2)
+  local f = io.open(o2 .. '/.ai/plans/x.md', 'w'); f:write('x'); f:close()
+  check('stale plans: nothing outside git', #ps.stale_plans() == 0)
+  vim.cmd.cd(root)
+  os.remove(pd .. 'feat-bar.md'); os.remove(pd .. 'feat-remote.md'); os.remove(pd .. 'notes.txt')
+end
+-- ---- 4.10: the Claude Code SessionStart hook prints the same plan file nvim-local uses ----
+do
+  local HOOK = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h:h') .. '/claude/hooks/plan-context.sh'
+  -- cwd: where Claude Code runs it; CLAUDE_PROJECT_DIR: the project root it passes (may not exist).
+  local function hook(dir, cwd)
+    local ok, res = pcall(function()
+      return vim.system({ HOOK }, { cwd = cwd or dir, env = { CLAUDE_PROJECT_DIR = dir }, text = true }):wait(10000)
+    end)
+    if not ok then return -1, tostring(res) end
+    return res.code, res.stdout or ''
+  end
+  check('hook: the script exists and is executable', vim.fn.executable(HOOK) == 1, HOOK)
+  local start = vim.trim(vim.fn.system({ 'git', 'rev-parse', '--abbrev-ref', 'HEAD' }))
+  for _, b in ipairs({ 'feat/foo', 'release/v1.2', 'a+b@c', 'café/ünï', 'x__y--z', 'UPPER/Case_1' }) do
+    vim.fn.system({ 'git', 'checkout', '-q', '-b', b })
+    local info = ps.get_plan_info()
+    local marker = 'plan for ' .. b
+    vim.fn.mkdir(vim.fn.fnamemodify(info.plan_path, ':h'), 'p')
+    local f = io.open(info.plan_path, 'w'); f:write('# Plan: x\n' .. marker .. '\n'); f:close()
+    local code, out = hook(root)
+    check('hook: branch ' .. b .. ' -> ' .. info.rel_plan_path, code == 0 and out:find('(' .. info.rel_plan_path .. ')', 1, true) ~= nil and out:find(marker, 1, true) ~= nil, out:sub(1, 200))
+    os.remove(info.plan_path)
+    vim.fn.system({ 'git', 'checkout', '-q', start })
+    vim.fn.system({ 'git', 'branch', '-q', '-D', b })
+  end
+  vim.fn.system({ 'git', 'checkout', '-q', '--detach' })
+  local dinfo = ps.get_plan_info()
+  local df = io.open(dinfo.plan_path, 'w'); df:write('# Plan: detached\n'); df:close()
+  local dcode, dout = hook(root)
+  check('hook: a detached HEAD gets its own plan', dcode == 0 and dout:find('(' .. dinfo.rel_plan_path .. ')', 1, true) ~= nil, { dout:sub(1, 120), dinfo.rel_plan_path })
+  os.remove(dinfo.plan_path)
+  vim.fn.system({ 'git', 'checkout', '-q', start })
+  -- No plan: nothing printed, exit 0.
+  local saved = rd(plan)
+  if saved then os.remove(plan) end
+  local ncode, nout = hook(root)
+  check('hook: no plan prints nothing and exits 0', ncode == 0 and nout == '', nout)
+  -- A huge plan is cut.
+  local hf = io.open(plan, 'w'); hf:write('# Plan: big\n' .. string.rep('x', 20000) .. '\n'); hf:close()
+  local hcode, hout = hook(root)
+  check('hook: a huge plan is cut under Claude Code\'s 10,000-character limit', hcode == 0 and #hout < 10000 and hout:find('cut at 9000 of', 1, true) ~= nil, #hout)
+  os.remove(plan)
+  if saved then local sf = io.open(plan, 'w'); sf:write(saved); sf:close() end
+  -- Outside git: .ai/plan.md in the folder; a missing folder is fine too.
+  local og = vim.fn.tempname(); vim.fn.mkdir(og .. '/.ai', 'p')
+  local of = io.open(og .. '/.ai/plan.md', 'w'); of:write('# Plan: no git\n'); of:close()
+  local ocode, oout = hook(og)
+  check('hook: outside git it prints .ai/plan.md', ocode == 0 and oout:find('(.ai/plan.md)', 1, true) ~= nil and oout:find('# Plan: no git', 1, true) ~= nil, oout)
+  -- A repository with no commits yet: nvim-local and the hook both use .ai/plan.md.
+  local nc = vim.fn.tempname(); vim.fn.mkdir(nc .. '/.ai', 'p'); vim.fn.system({ 'git', '-C', nc, 'init', '-q' })
+  local nf = io.open(nc .. '/.ai/plan.md', 'w'); nf:write('# Plan: unborn\n'); nf:close()
+  vim.cmd.cd(nc); local nrel = ps.get_plan_info().rel_plan_path; vim.cmd.cd(root)
+  local ucode, uout = hook(nc)
+  check('hook: a repository with no commits uses the plan nvim-local uses', nrel == '.ai/plan.md' and ucode == 0 and uout:find('# Plan: unborn', 1, true) ~= nil, { nrel, uout })
+  vim.fn.delete(nc, 'rf')
+  -- A plan (or .ai/, .ai/plans/) that is a symlink is never printed: a cloned repo could point it at any file.
+  local sl = vim.fn.tempname(); vim.fn.mkdir(sl .. '/.ai/plans', 'p'); vim.fn.system({ 'git', '-C', sl, 'init', '-q' })
+  vim.fn.system({ 'git', '-C', sl, '-c', 'user.email=t@e.invalid', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'i' })
+  local sbr = ps.sanitize_branch(vim.trim(vim.fn.system({ 'git', '-C', sl, 'rev-parse', '--abbrev-ref', 'HEAD' })))
+  local secret = vim.fn.tempname(); local sf = io.open(secret, 'w'); sf:write('TOP SECRET\n'); sf:close()
+  vim.uv.fs_symlink(secret, sl .. '/.ai/plans/' .. sbr .. '.md')
+  local scode, sout = hook(sl)
+  check('hook: a plan that is a symlink is not printed', scode == 0 and not sout:find('TOP SECRET', 1, true), sout)
+  vim.fn.delete(sl .. '/.ai', 'rf'); vim.fn.mkdir(sl .. '/elsewhere/plans', 'p')
+  local ef = io.open(sl .. '/elsewhere/plans/' .. sbr .. '.md', 'w'); ef:write('TOP SECRET\n'); ef:close()
+  vim.uv.fs_symlink(sl .. '/elsewhere', sl .. '/.ai')
+  local s2code, s2out = hook(sl)
+  check('hook: an .ai folder that is a symlink is not followed', s2code == 0 and not s2out:find('TOP SECRET', 1, true), s2out)
+  vim.fn.delete(sl, 'rf'); os.remove(secret)
+  local mcode, mout = hook(og .. '/does-not-exist', og)
+  check('hook: a folder that does not exist is a quiet no-op', mcode == 0 and mout == '', mout)
+  vim.fn.delete(og, 'rf')
+end
+-- ---- 4.11: the shared plan helpers (lua/workflow/plan.lua), used by nvim and nvim-local ----
+do
+  local wp = require('workflow.plan')
+  check('shared: plan_store uses the shared module', ps.shared == wp and ps.checklist_items == ps.checklist_items and ps.sanitize_branch('a/b') == wp.sanitize_branch('a/b'))
+  check('shared: locate matches nvim-local', wp.locate().rel == ps.get_plan_info().rel_plan_path and wp.locate().path == ps.get_plan_info().plan_path, { wp.locate(), ps.get_plan_info().rel_plan_path })
+  local T = GOOD:gsub('add tests', 'add tests\n- [ ] **3** ship it')
+  local done, total = wp.progress(T)
+  check('shared: progress counts checklist steps only', done == 0 and total == 3, { done, total })
+  local m1 = wp.mark_done(T, 2)
+  check('shared: mark_done marks the step', m1 and m1:find('%- %[x%] %*%*2%*%* add tests') ~= nil and select(1, wp.progress(m1)) == 1, m1)
+  check('shared: Active step moves to the first unfinished step', wp.field_value(m1, 'Active step') == '1 write greet', wp.field_value(m1, 'Active step'))
+  check('shared: nothing else changes', (m1:gsub('%[x%] %*%*2%*%*', '[ ] **2**'):gsub('Active step:%*%* [^\n]*', 'X')) == (T:gsub('Active step:%*%* [^\n]*', 'X')))
+  check('shared: an already-done step is refused', select(2, wp.mark_done(m1, 2)) == 'step 2 is already done')
+  check('shared: a missing step is refused', select(2, wp.mark_done(T, 9)) == 'no step 9 in the checklist')
+  local all = wp.mark_done(wp.mark_done(m1, 1), 3)
+  check('shared: the last step leaves "all steps done"', wp.field_value(all, 'Active step') == 'all steps done', wp.field_value(all, 'Active step'))
+  -- Same result as nvim-local's own marking (:LocalDone), so a plan marked in either setup reads the same.
+  wf(plan, T)
+  wp.pick_done(2)
+  local from_nvim = rd(plan)
+  wf(plan, T)
+  ps.mark_step_done(2)
+  check('shared: marking a step in nvim writes the same file as nvim-local\'s :LocalDone', from_nvim ~= nil and rd(plan) == from_nvim, { rd(plan), from_nvim })
+  -- The label for headers: from the current folder's plan, cached briefly.
+  wf(plan, T)
+  vim.wait(2100, function() return false end)
+  check('shared: label shows progress', wp.label() == 'plan:0/3', wp.label())
+  wf(plan, m1)
+  check('shared: label is cached for a moment', wp.label() == 'plan:0/3')
+  vim.wait(2100, function() return false end)
+  check('shared: then reads the plan again', wp.label() == 'plan:1/3', wp.label())
+  os.remove(plan)
+  vim.wait(2100, function() return false end)
+  check('shared: no plan, no label', wp.label() == nil)
+  -- open() from a chat or other special window opens the plan elsewhere, never in that window.
+  wf(plan, T)
+  vim.cmd('enew'); vim.bo.buftype = 'nofile'; vim.bo.filetype = 'AgenticChat'
+  local chatwin, chatbuf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local only = #vim.api.nvim_tabpage_list_wins(0) == 1
+  check('shared: open() works from a chat window', wp.open() == true and vim.api.nvim_buf_get_name(0) == plan, vim.api.nvim_buf_get_name(0))
+  check('shared: ...and leaves the chat window showing the chat', vim.api.nvim_win_get_buf(chatwin) == chatbuf and vim.api.nvim_get_current_win() ~= chatwin, { only = only })
+  vim.cmd('only')
+  os.remove(plan)
+  check('shared: open() without a plan says so and opens nothing', wp.open() == false)
+  -- Unsaved edits in an open plan: <leader>aP shows that buffer; <leader>ak refuses (a later :w would undo it).
+  wf(plan, T)
+  vim.cmd('edit ' .. vim.fn.fnameescape(plan))
+  local pbuf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(pbuf, 0, 1, false, { '# Plan: edited, not saved' })
+  vim.cmd('enew')
+  check('shared: open() with unsaved edits shows that buffer (no E37)', wp.open() == true and vim.api.nvim_get_current_buf() == pbuf)
+  wp.pick_done(3)
+  check('shared: pick_done refuses while the plan has unsaved edits', not (rd(plan) or ''):find('%[x%] %*%*3%*%*'), rd(plan))
+  vim.cmd('edit! ' .. vim.fn.fnameescape(plan))
+  wp.pick_done(3)
+  check('shared: ...and once saved, marks it and reloads the open buffer', (rd(plan) or ''):find('%[x%] %*%*3%*%*') ~= nil
+    and table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), '\n'):find('%[x%] %*%*3%*%*') ~= nil)
+  vim.cmd('bwipeout! ' .. pbuf)
+  os.remove(plan)
+  -- pick_done with a number marks without the picker and writes the file.
+  wf(plan, T)
+  wp.pick_done(3)
+  check('shared: pick_done(3) marks step 3 in the file', (rd(plan) or ''):find('%- %[x%] %*%*3%*%* ship it') ~= nil, rd(plan))
+  os.remove(plan)
+end
+-- ---- 4.12: claude/conventions.md (what the Claude Code skills write) parses with nvim-local's code ----
+do
+  local repo = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h:h')
+  local conv = rd(repo .. '/claude/conventions.md') or ''
+  local blocks = {}
+  for body in conv:gmatch('```markdown\n(.-)\n%s*```') do table.insert(blocks, (body:gsub('\n  ', '\n'))) end
+  local function block(prefix) for _, b in ipairs(blocks) do if vim.trim(b):find('^' .. vim.pesc(prefix)) then return vim.trim(b) end end end
+  local P, S, T, ST, G = block('# Plan:'), block('# Spec:'), block('# NNN:'), block('## Status'), block('# Grill:')
+  check('conventions: every example block found', P and S and T and ST and G, #blocks)
+  -- The plan.
+  local items = ps.checklist_items(P or '')
+  check('conventions plan: two steps, numbered, the ticket step named by its file', #items == 2 and items[1].number == 1 and items[1].text == '001-<slug>: <title>' and not items[1].checked, items)
+  check('conventions plan: Active step and Latest Handoff read', ps._field_value(P or '', 'Active step') == '1 001-<slug>: <title>' and (ps._field_value(P or '', 'Latest Handoff') or ''):find('^Done: ') ~= nil)
+  local saved_plan = rd(plan)
+  local pr = cmd(chat(), { mode = 'replace', content = P or '' })
+  check('conventions plan: the plan tool accepts it as a plan', pr.status == 'success', pr)
+  if saved_plan then wf(plan, saved_plan) else os.remove(plan) end
+  -- The spec.
+  local ex = ps.spec_examples(S or '')
+  check('conventions spec: Behaviour items and one example each', vim.deep_equal(ex.items, { 1, 2 }) and #ex.missing == 0 and ex.examples[1] ~= nil, ex)
+  local rv = require('local_ai.lib.review')
+  check("conventions spec: /review's item list", #rv.check_items({ { rel = '.ai/specs/x.md', text = S or '' } }) == 2)
+  -- The ticket.
+  local spec_rel, scope = rv.linked_spec(T or '')
+  check("conventions ticket: its spec line and items", spec_rel == '.ai/specs/<slug>.md' and scope and scope['2'] and scope['3'], { spec_rel, scope })
+  local acc = rv.check_items({ { rel = '.ai/tickets/x.md', text = T or '' } })
+  check('conventions ticket: one acceptance item, not the examples', #acc == 1 and acc[1].id == 'A1', acc)
+  check('conventions ticket: the approval line /implement reads', require('local_ai.lib.test_gate').approved_in((T or '') .. '\n\n' .. (ST or '')) == '<test file>, <test file>')
+  -- The grill record matches what nvim-local saves.
+  check('conventions grill: header as nvim-local writes it', (G or ''):find('^# Grill: <topic>\n\nAgreed with the user in /grill %(') ~= nil, G)
+  -- Words the skills quote must match the code.
+  check('conventions: the branch file name example', ps.sanitize_branch('feat/foo') == 'feat-foo' and conv:find('`feat/foo` → `feat-foo`', 1, true) ~= nil)
+  local tt = rd(repo .. '/claude/skills/to-tickets/SKILL.md') or ''
+  check('/to-tickets skill names the approval words code accepts', vim.iter(ps.APPROVAL_WORDS):all(function(w) return tt:find(w, 1, true) ~= nil end)
+    and vim.iter(ps.APPROVAL_WORDS):all(function(w) return ps.user_approves(w) end), ps.APPROVAL_WORDS)
+  check('/implement skill writes the approval line test_gate reads', (rd(repo .. '/claude/skills/implement/SKILL.md') or ''):find(require('local_ai.lib.test_gate').APPROVED_LINE, 1, true) ~= nil)
+end
 print(string.format('RESULT plan_store_spec: %d passed, %d failed', pass, fail))
 vim.cmd('cquit ' .. (fail > 0 and 1 or 0))

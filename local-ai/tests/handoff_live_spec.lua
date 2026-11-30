@@ -269,6 +269,10 @@ local ok, err = xpcall(function()
   check('mech', 'emergency on a real tool round rolls over as an emergency', em2 and em2:find('emergency @'), notes_since(n))
   check('mech', 'emergency handoff prompt was sent (not "chat is still busy")', not any_since(n, 'failed to submit handoff'), notes_since(n))
   check('mech', 'the agent did not carry on after the emergency (at most the one resend, stopped)', sent_after_em <= 1, sent_after_em)
+  -- The stopped chat must end its turn: a chat left "in progress" (current_request or
+  -- _turn_in_progress) after an emergency looks busy forever (the workflow run's waits all timed out).
+  local j_idle = vim.wait(30000, function() return not J.current_request and not J._turn_in_progress end, 200)
+  check('mech', 'the old chat is idle after the emergency rollover', j_idle, { current_request = J.current_request ~= nil, turn = J._turn_in_progress })
   cg.setup(DEFAULTS)
 end, debug.traceback)
 

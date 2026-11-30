@@ -153,6 +153,93 @@ NVIM_IDE=0 BOOTSTRAP="$REPO_DIR/scripts/bootstrap.lua" LOCK_SNAPSHOT="$SNAPSHOT"
 	"$NVIM" --headless "+lua dofile(os.getenv('BOOTSTRAP'))" "+cquit 3" ||
 	die "Some components did not install or verify (see above). Re-running this script usually fixes network hiccups."
 
+# --- 4b. Claude Code skills -------------------------------------------------------------------
+# /ask-matt, /grill, /to-spec, /to-tickets, /implement, /review-diff, /retro and the two review
+# subagents, linked into Claude Code's user folders so every session has them (they only run when
+# you type them). Same rules as nvim-local's links: a link of ours is re-pointed; anything else in
+# the way stops the script.
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+claude_link() {
+	local dest="$1" src="$2" target rel
+	[ -e "$src" ] || return 0 # an empty glob
+	rel="${src#"$REPO_DIR"/}"
+	if [ -L "$dest" ]; then
+		target="$(readlink "$dest")"
+		[ "$target" = "$src" ] && return 0
+		case "$target" in
+		"$REPO_DIR"/* | */"$rel") ln -sfn "$src" "$dest" || die "Couldn't relink $dest." ; echo "  relinked $dest" ;;
+		*) die "$dest is a symlink to $target, which isn't part of this repo. Move it aside and re-run this script." ;;
+		esac
+	elif [ -e "$dest" ]; then
+		die "$dest already exists and isn't a link to this repo. Move it aside (e.g. mv \"$dest\" \"$dest.bak\") and re-run this script."
+	else
+		ln -s "$src" "$dest" || die "Couldn't link $dest."
+		echo "  linked $dest"
+	fi
+}
+say "Linking the Claude Code skills into $CLAUDE_DIR"
+mkdir -p "$CLAUDE_DIR/skills" "$CLAUDE_DIR/agents"
+for skill in "$REPO_DIR"/claude/skills/*/; do
+	skill="${skill%/}"
+	claude_link "$CLAUDE_DIR/skills/$(basename "$skill")" "$skill"
+done
+for agent in "$REPO_DIR"/claude/agents/*.md; do
+	claude_link "$CLAUDE_DIR/agents/$(basename "$agent")" "$agent"
+done
+
+# The SessionStart hook that shows a new session the branch's plan (.ai/plans/<branch>.md), added to
+# Claude Code's settings.json. Only that one entry is added or re-pointed (an entry from an older clone
+# of this repo); everything else in the file is kept. A file that isn't valid JSON is left alone.
+say "Adding the plan hook to $CLAUDE_DIR/settings.json"
+python3 -I - "$CLAUDE_DIR/settings.json" "$REPO_DIR/claude/hooks/plan-context.sh" <<'PY' || die "Couldn't update $CLAUDE_DIR/settings.json (see above); it was left as it was."
+import json, os, shlex, shutil, sys, tempfile, time
+path, script = sys.argv[1], sys.argv[2]
+if os.path.islink(path) and not os.path.exists(path):
+    sys.exit("  %s is a link to a file that doesn't exist; fix it, then re-run this script." % path)
+real = os.path.realpath(path)
+settings = {}
+if os.path.exists(real):
+    try:
+        with open(real, encoding="utf-8") as f:
+            settings = json.load(f)
+    except ValueError as e:
+        sys.exit("  %s isn't valid JSON (%s); fix it, then re-run this script." % (path, e))
+    if not isinstance(settings, dict):
+        sys.exit("  %s doesn't hold a JSON object; fix it, then re-run this script." % path)
+# /bin/sh: the hook then doesn't depend on the script's execute bit.
+command = "/bin/sh " + shlex.quote(script)
+hooks = settings.setdefault("hooks", {})
+if not isinstance(hooks, dict) or not isinstance(hooks.setdefault("SessionStart", []), list):
+    sys.exit("  %s has an unexpected \"hooks\" shape; add the hook by hand: %s" % (path, command))
+ours = []
+for group in hooks["SessionStart"]:
+    inner = group.get("hooks") if isinstance(group, dict) else None
+    for h in inner if isinstance(inner, list) else []:
+        if isinstance(h, dict) and str(h.get("command", "")).strip("'\"").endswith("/claude/hooks/plan-context.sh"):
+            ours.append(h)
+if ours and all(h.get("command") == command for h in ours):
+    print("  already there")
+    sys.exit(0)
+if ours:
+    for h in ours:
+        h["command"] = command
+    print("  re-pointed the hook to " + script)
+else:
+    hooks["SessionStart"].append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+    print("  added " + script)
+os.makedirs(os.path.dirname(real), exist_ok=True)
+if os.path.exists(real):
+    backup = real + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(real, backup)  # keeps the file's permissions: settings may hold keys
+    print("  backup: " + backup)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".settings.")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(settings, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.chmod(tmp, (os.stat(real).st_mode & 0o777) if os.path.exists(real) else 0o600)
+os.replace(tmp, real)
+PY
+
 # --- 5. nvim-local (--both) -------------------------------------------------------------------
 if [ "$MODE" = both ]; then
 	cp "$SNAPSHOT" "$LOCK" # setup-local.sh derives nvim-local's pins from this file
@@ -180,4 +267,12 @@ cat <<EOF
   2. Terminal: use Ghostty (in ~/Applications), or in Terminal.app set the font to
      "JetBrainsMono Nerd Font" and enable Settings > Profiles > Keyboard > "Use Option as Meta key".
   3. Open a new terminal window and run: $run_cmd
+  4. If you use the workflow commands (/grill, /to-spec, ...) in other repos, keep their working
+     files out of git by adding these lines to your global gitignore (~/.config/git/ignore):
+       .ai/plans/
+       .ai/grill/
+       .ai/reviews/
+       .ai/retros/
+       .ai/tickets/
+       .ai/test-command
 EOF

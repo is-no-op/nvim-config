@@ -178,6 +178,45 @@ local ok, err = xpcall(function()
   check('the refusal is reported', any_since(n, 'tracked by git') ~= nil, notes_since(n))
   vim.fn.system({ 'git', 'rm', '-q', '--cached', '.ai/test-command' })
   os.remove(tc_path)
+  -- ---- 4.6: the mid-turn emergency never strands a chat (seen live in --session: a chat went from
+  --      ~12k to 16.2k mid-turn without an emergency stop) ----
+  do
+    local saved = vim.deepcopy(cg.config())
+    cg.setup(vim.tbl_extend('force', saved, { emergency_tokens = 1, cooldown_ms = 0 }))
+    local H = cc.chat(); point_at_fake(H)
+    local E = cc.chat(); point_at_fake(E)
+    table.insert(H.messages, { role = 'user', content = 'busy chat' })
+    table.insert(E.messages, { role = 'user', content = 'a tool result that pushed this chat over the limit' })
+    -- 1. Another handoff holds the lock: nothing to do now, and the reason is kept.
+    wf(reply_file, 'SLEEP 3')
+    check('emergency test: a slow handoff takes the lock', cg.handoff(H.bufnr, { manual = false, reason = 'test lock' }))
+    cg._emergency_check(E.bufnr)
+    local d = cg.debug_state(E.bufnr)
+    check('emergency skipped while another handoff holds the lock, and says why', d.emergency == nil and d.skipped and d.skipped.why == 'another handoff holds the lock', d)
+    vim.wait(15000, function() return not cg.debug_state(E.bufnr).locked end, 100)
+    -- 2. It fires, then the lock is taken before its handoff starts: the flag is cleared, not stranded.
+    wf(reply_file, 'Done: x\nFiles: none\nNext: y')
+    local n = #notes
+    cg._emergency_check(E.bufnr)
+    check('emergency fires once the lock is free', any_since(n, 'mid%-turn %(emergency limit') ~= nil and cg.debug_state(E.bufnr).emergency ~= nil, notes_since(n))
+    local H2 = cc.chat(); point_at_fake(H2)
+    table.insert(H2.messages, { role = 'user', content = 'another busy chat' })
+    wf(reply_file, 'SLEEP 3')
+    cg.handoff(H2.bufnr, { manual = false, reason = 'test lock 2' })
+    vim.wait(2500, function() return false end)
+    d = cg.debug_state(E.bufnr)
+    check("emergency flag cleared when its handoff couldn't start", d.emergency == nil and d.skipped and d.skipped.why == "the emergency handoff didn't start", d)
+    vim.wait(15000, function() return not cg.debug_state(E.bufnr).locked end, 100)
+    -- 3. The next check fires again and the chat rolls over.
+    wf(reply_file, 'Done: x\nFiles: none\nNext: y')
+    n = #notes
+    cg._emergency_check(E.bufnr)
+    local em = wait_rollover(n, 15000)
+    check('the chat is checked again and rolls over as an emergency', em ~= nil and em:find('emergency @', 1, true) ~= nil, notes_since(n))
+    vim.wait(2000, function() return false end)
+    check('the emergency flag is cleared once its handoff is over', cg.debug_state(E.bufnr).emergency == nil, cg.debug_state(E.bufnr))
+    cg.setup(saved)
+  end
 end, debug.traceback)
 if not ok then fail = fail + 1; print('FAIL script error: ' .. tostring(err)) end
 

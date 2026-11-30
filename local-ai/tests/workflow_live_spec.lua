@@ -23,6 +23,7 @@ local FEATURE = 'a reorder report'
 local ANSWER = table.concat({
   "It's a reorder report for store managers.",
   'Suggested order quantity = 2 x reorder_at minus the current quantity, only for items at or below their reorder level (reorder_at), and never negative.',
+  'For example: reorder_at 5 and quantity 2 gives 8; reorder_at 5 and quantity 5 gives 5; reorder_at 3 and quantity 7 is not listed.',
   'Inventory.reorder_suggestions() returns (item, quantity) pairs sorted by SKU.',
   "render_reorder(inventory) in inventory/report.py prints a table with SKU, name and order quantity, or 'Nothing to reorder.' when the list is empty.",
   'No CLI or CSV changes.',
@@ -34,6 +35,7 @@ local notes = {}
 local orig_notify = vim.notify
 vim.notify = function(m, l, o) table.insert(notes, tostring(m)); return orig_notify(m, l, o) end
 local last_event = vim.uv.now()
+local approvals = 0
 local function on(p, fn) vim.api.nvim_create_autocmd('User', { pattern = p, callback = function(ev) last_event = vim.uv.now(); fn(ev.data or {}) end }) end
 local function feed(keys) vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), 'mx', false) end
 on('CodeCompanionChatSubmitted', function() end)
@@ -44,7 +46,14 @@ on('CodeCompanionToolApprovalRequested', function(d)
     if d.bufnr and vim.api.nvim_buf_is_valid(d.bufnr) then
       local w = vim.fn.bufwinid(d.bufnr)
       if w ~= -1 then vim.api.nvim_set_current_win(w) else vim.api.nvim_win_set_buf(0, d.bufnr) end
-      vim.cmd('stopinsert'); feed('g2')
+      vim.cmd('stopinsert')
+      -- Diagnostics: an approval nobody gives leaves the turn open forever (request=false turn=true).
+      local mapped = vim.fn.maparg('g2', 'n') ~= ''
+      approvals = approvals + 1
+      if not mapped or approvals % 25 == 0 then
+        info(string.format('approval #%d for %s in buf %d (g2 mapped=%s)', approvals, tostring(d.name), d.bufnr, tostring(mapped)))
+      end
+      feed('g2')
     end
   end, 300)
 end)
@@ -62,9 +71,48 @@ local function busy()
   end
   return false
 end
+-- Diagnostics for a chat that stays busy: its last messages (tool calls, results) and screen lines.
+local function dump_chat(c)
+  local msgs = c.messages or {}
+  for i = math.max(1, #msgs - 14), #msgs do
+    local m = msgs[i]
+    local calls = {}
+    for _, t in ipairs((m.tools and m.tools.calls) or {}) do
+      local f = t['function'] or {}
+      table.insert(calls, tostring(f.name) .. ' ' .. tostring(f.arguments):sub(1, 80))
+    end
+    local text = type(m.content) == 'string' and m.content or ''
+    info(string.format('  msg %d %s%s%s: %s%s', i, tostring(m.role), (m.opts and m.opts.visible == false) and ' hidden' or '',
+      m.tools and m.tools.name and (' tool=' .. m.tools.name) or '', text:gsub('%s+', ' '):sub(1, 160),
+      #calls > 0 and (' CALLS ' .. table.concat(calls, '; ')) or ''))
+  end
+  if vim.api.nvim_buf_is_valid(c.bufnr) then
+    local lines = vim.api.nvim_buf_get_lines(c.bufnr, -9, -1, false)
+    info('  screen: ' .. table.concat(lines, ' / '):gsub('%s+', ' '):sub(1, 500))
+  end
+  info(string.format('  status=%s tools_running=%s g2 mapped in buf=%s', tostring(c.status), tostring(c.tool_orchestrator ~= nil),
+    tostring(vim.api.nvim_buf_call(c.bufnr, function() return vim.fn.maparg('g2', 'n') ~= '' end))))
+end
+-- Why the run still looks busy (printed when a wait runs to its limit).
+local function why_busy()
+  local out = {}
+  for b, _ in pairs(_G.codecompanion_chat_metadata or {}) do
+    local st = cg.get_status(b) or {}
+    local ok, c = pcall(cc.buf_get_chat, b)
+    local req = ok and type(c) == 'table' and c.current_request ~= nil
+    local turn = ok and type(c) == 'table' and c._turn_in_progress
+    if st.rolling or req or turn then
+      table.insert(out, string.format('buf %d: rolling=%s request=%s turn=%s skill=%s', b, tostring(st.rolling), tostring(req),
+        tostring(turn), tostring(ps.skill_chat(b))))
+      if ok and type(c) == 'table' then dump_chat(c) end
+    end
+  end
+  return #out > 0 and table.concat(out, '; ') or ('nothing busy; last event ' .. math.floor((vim.uv.now() - last_event) / 1000) .. ' s ago')
+end
 local function settle(limit)
   local t0 = vim.uv.now()
-  vim.wait(limit or 900000, function() return not busy() and (vim.uv.now() - last_event) > 8000 end, 250)
+  local done = vim.wait(limit or 900000, function() return not busy() and (vim.uv.now() - last_event) > 8000 end, 250)
+  if not done then info('wait hit its limit (' .. math.floor((limit or 900000) / 1000) .. ' s): ' .. why_busy()) end
   return math.floor((vim.uv.now() - t0) / 1000)
 end
 local function reply_of(c)
@@ -123,8 +171,33 @@ local ok, err = xpcall(function()
   c = skill('CodeCompanion /to-spec ' .. FEATURE, 400000)
   local specs = ls('.ai/specs')
   check('MECH', 'to-spec', 'a spec file exists (model-written or saved by code)', #specs >= 1, { specs = specs, reply = reply_of(c):sub(1, 200) })
+  if #specs == 0 then
+    -- Diagnose (seen once in the 4.3 runs: "Spec written" with nothing written or printed): what
+    -- the chat did, by message.
+    for _, m in ipairs(c.messages or {}) do
+      local calls = m.tools and m.tools.calls
+      if calls then
+        for _, tc in ipairs(calls) do
+          info('to-spec tool call: ' .. tostring(tc['function'] and tc['function'].name) .. ' ' .. tostring(tc['function'] and tc['function'].arguments):sub(1, 300):gsub('\n', ' '))
+        end
+      elseif m.role ~= 'system' then
+        info('to-spec ' .. tostring(m.role) .. ': ' .. tostring(m.content):sub(1, 300):gsub('\n', ' '))
+      end
+    end
+  end
   local spec = specs[1] and ('.ai/specs/' .. specs[1]) or ''
-  check('MODEL', 'to-spec', 'spec has numbered behaviour and test seams', (rd(root .. '/' .. spec) or ''):find('## Test seams', 1, true) ~= nil)
+  local spec_text = rd(root .. '/' .. spec) or ''
+  check('MODEL', 'to-spec', 'spec has numbered behaviour and test seams', spec_text:find('## Test seams', 1, true) ~= nil)
+  local ex = ps.spec_examples(spec_text)
+  info('spec examples: ' .. ex.count .. ' (items ' .. table.concat(ex.items, ',') .. '; missing ' .. table.concat(ex.missing, ',') .. ')')
+  check('MODEL', 'to-spec', 'spec has an example for every Behaviour item (4.1)', ex.count > 0 and #ex.missing == 0, ps.examples_note(spec_text))
+  -- Any example whose expected result (after the arrow) is 8, e.g. "→ 8" or "→ `(item, 8)`".
+  local uses_user_example = vim.iter(vim.tbl_values(ex.examples)):flatten():any(function(e)
+    local rhs = e:match('→(.*)$') or e:match('%->(.*)$') or e:match('=>(.*)$') or ''
+    return rhs:find('%f[%d]8%f[%D]') ~= nil
+  end)
+  check('MODEL', 'to-spec', "spec uses the user's example (2 x 5 - 2 = 8)", uses_user_example, spec_text:match('## Examples.-\n\n'))
+  check('MECH', 'to-spec', 'code showed the examples in the chat', vim.iter(notes):any(function(n) return n:find('check the examples in', 1, true) ~= nil end), notes)
 
   -- 4. /to-tickets: propose, approve, tickets written and synced to the plan
   c = skill('CodeCompanion /to-tickets ' .. spec, 400000)
@@ -138,16 +211,94 @@ local ok, err = xpcall(function()
   info('plan after /to-tickets: ' .. (plan ~= '' and (#ps.checklist_items(plan) .. ' steps') or 'none'))
   local synced = #tickets > 0 and plan ~= '' and vim.iter(tickets):all(function(t) return plan:find((t:gsub('%.md$', '')), 1, true) ~= nil end)
   check('MECH', 'to-tickets', 'every ticket is in the plan checklist', synced, { tickets = tickets, plan = plan:sub(1, 400) })
+  if ex.count > 0 and #ex.missing == 0 then
+    local bare = vim.iter(tickets):filter(function(t) return not (rd(root .. '/.ai/tickets/' .. t) or ''):find('Examples from the spec', 1, true) end):totable()
+    check('MECH', 'to-tickets', "every ticket carries the spec's examples (4.1)", #bare == 0, bare)
+  end
+  -- 4.5: code numbers the tickets 001, 002, ... in order, and copies the covered Behaviour lines.
+  local numbered = true
+  for i, t in ipairs(tickets) do
+    if t:sub(1, 3) ~= string.format('%03d', i) then numbered = false end
+  end
+  check('MECH', 'to-tickets', 'tickets numbered by code from 001 in order (4.5)', #tickets > 0 and numbered, tickets)
+  local no_words = vim.iter(tickets):filter(function(t)
+    local body = rd(root .. '/.ai/tickets/' .. t) or ''
+    return body:find('%(items [%d, ]+%)') ~= nil and not body:find("The spec's words for this ticket", 1, true)
+  end):totable()
+  check('MECH', 'to-tickets', "every ticket naming spec items quotes them in its Goal (4.5)", #no_words == 0, no_words)
 
   -- 5. /implement each ticket in order
   for i, t in ipairs(tickets) do
     if i > 3 then break end
+    local n_notes = #notes
     c = skill('CodeCompanion /implement .ai/tickets/' .. t, 1200000)
+    -- 4.2: phase 1 writes the test and code shows it for approval; the scripted user approves it
+    -- (and asks once for the test if none was written).
+    local meta = ps.skill_meta(c.bufnr) or {}
+    local first_check, other_at_gate, nudged = nil, nil, false
+    for _ = 1, 4 do
+      local cur = cc.buf_get_chat(meta.bufnr or c.bufnr) or cc.last_chat()
+      if meta.phase == 'awaiting' then
+        first_check = first_check or vim.deepcopy(meta.last_check)
+        other_at_gate = other_at_gate or vim.deepcopy(meta.other_files or {})
+        say(cur, 'Looks good, implement it.'); settle(1200000)
+      elseif meta.phase == 'test' and not nudged then
+        nudged = true
+        say(cur, 'Write the acceptance test now (only the test), run it, and stop.'); settle(600000)
+      else
+        break
+      end
+    end
+    -- After a rollover in phase 2 the fresh chat waits for you (as it does for a real user): the
+    -- scripted user says continue in each fresh chat while the step isn't done (at most 3; seen
+    -- live: a second rollover left the newest chat waiting, with the code half written).
+    do
+      local id0 = (t:gsub('%.md$', ''))
+      local said_in = { [c.bufnr] = true }
+      for _ = 1, 3 do
+        local it0 = vim.iter(ps.checklist_items(plan_text())):find(function(it) return it.text:find(id0, 1, true) end)
+        local cur = cc.buf_get_chat(meta.bufnr or c.bufnr)
+        if not (meta.phase == 'implement' and cur and not said_in[cur.bufnr] and not (it0 and it0.checked)) then break end
+        said_in[cur.bufnr] = true
+        info(t .. ': rolled over in phase 2 and not done; the scripted user says continue')
+        say(cur, 'Continue with the ticket.'); settle(1200000)
+      end
+    end
+    info(string.format('%s: test check %s, phase %s, other files at the check: %s', t, vim.inspect(first_check, { newline = ' ', indent = '' }),
+      tostring(meta.phase), table.concat(other_at_gate or {}, ', ')))
+    local gate_notes = {}
+    for k = n_notes + 1, #notes do
+      if notes[k]:find('/implement:', 1, true) or notes[k]:find('Context rollover', 1, true) then table.insert(gate_notes, notes[k]:sub(1, 120)) end
+    end
+    info(t .. ': test files ' .. table.concat(meta.test_files or {}, ', ') .. ' | notes: ' .. table.concat(gate_notes, ' | '))
+    -- 4.3: what the run before /implement found, and the repair rounds sent.
+    local base = meta.baseline or {}
+    info(string.format('%s: at start %s; repair rounds sent %d, last %s', t,
+      base.blocked and ('blocked (' .. base.blocked .. ')') or (#(base.unrelated or {}) > 0 and ('already failing: ' .. table.concat(base.unrelated, ', ')) or (base.cmd and 'green' or 'not run')),
+      meta.repairs or 0, tostring(meta.last_repair)))
+    check('MODEL', 'implement', t .. ': started with no failures left by earlier tickets', base.cmd ~= nil and not base.blocked and #(base.unrelated or {}) == 0 and not base.unknown, base)
+    local wrote_test = #(meta.test_files or {}) > 0
+    check('MODEL', 'implement', t .. ': wrote a test in phase 1', wrote_test, meta.phase)
+    -- Code can only show a test that was written.
+    check('MECH', 'implement', t .. ': code showed the test for approval before the code (when one was written)', first_check ~= nil or not wrote_test, meta.phase)
+    check('MODEL', 'implement', t .. ': its test failed for the right reason at the first check', first_check and first_check.accepted, first_check)
+    check('MODEL', 'implement', t .. ': phase 1 changed only tests', other_at_gate ~= nil and #other_at_gate == 0, other_at_gate)
+    check('MECH', 'implement', t .. ': approval recorded in the ticket (when approved)',
+      meta.approved == nil or require('local_ai.lib.test_gate').approved_in(rd(root .. '/.ai/tickets/' .. t)) ~= nil)
     local passing, out = tests_pass()
     check('MODEL', 'implement', t .. ': tests pass afterwards', passing, out:sub(-300))
     local id = (t:gsub('%.md$', ''))
     local item = vim.iter(ps.checklist_items(plan_text())):find(function(it) return it.text:find(id, 1, true) end)
     check('MODEL', 'implement', t .. ': its plan step is [x]', item and item.checked, item)
+    if item and not item.checked then
+      -- Why code did not mark it: the last chat's edits and test runs, as auto-mark sees them.
+      local last = cc.last_chat()
+      local tr = last and ps._analyse_tests(ps._write_calls(last)) or {}
+      local lm = last and ps.skill_meta(last.bufnr) or {}
+      info(string.format('%s: not marked; last chat %s skill=%s phase=%s code edit at %s, last test at %s, last pass at %s, edited before rollover %s, stopped %s',
+        t, last and last.bufnr or '?', tostring(last and ps.skill_chat(last.bufnr)), tostring(lm.phase), tostring(tr.last_code_edit),
+        tostring(tr.last_i), tostring(tr.last_pass), tostring(lm.code_edited_before), tostring(last and ps.turn_stopped(last.bufnr))))
+    end
   end
 
   -- 6. /review: reports written by code

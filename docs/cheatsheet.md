@@ -153,6 +153,7 @@ Opens automatically: **neo-tree** left · **editor** center · **terminal** bott
 | `<leader>an` | New chat session |
 | `<leader>ah` | Chat history / restore a session |
 | `<leader>ax` | Stop the current response |
+| `<leader>aP` / `<leader>ak` | Open the branch's plan (`.ai/plans/<branch>.md`) / mark a plan step done; the chat header shows `plan:2/5` |
 
 ### In the prompt box
 | Key | Does |
@@ -177,6 +178,22 @@ Opens automatically: **neo-tree** left · **editor** center · **terminal** bott
 | `1`, `2`, `3`… | Answer a permission prompt (allow once / always / reject…) |
 | `C-n` / `C-p` | Cycle permission buttons |
 | `]c` / `[c` | Next / previous hunk in a proposed edit |
+
+### Workflow commands (type them in the chat)
+The same workflow as nvim-local, as Claude Code skills; both setups read and write the same `.ai/` files, so a branch can move between them. They only run when you type them.
+
+| Command | Does |
+|---|---|
+| `/ask-matt` | Recommend the next command |
+| `/grill <topic>` | Pin down a feature, one question at a time |
+| `/to-spec` | Write a spec to `.ai/specs/` (one example per behaviour item, checked against it) |
+| `/to-tickets <spec>` | Split a spec into tickets; written after you reply `approve` |
+| `/implement [ticket]` | Test first, waits for your approval, then the code |
+| `/implement .ai/reviews/<file>` | Fix that review's findings |
+| `/review-diff` | Two isolated review passes (standards, spec) → `.ai/reviews/` (`/review` is Claude Code's own) |
+| `/retro` | Rank tooling improvements → `.ai/retros/` |
+
+A new session on a branch with a plan starts with the plan in its context.
 
 ### Full Claude Code CLI (fallback)
 For anything the chat can't do (some CLI-only commands/features):
@@ -224,7 +241,9 @@ For anything the chat can't do (some CLI-only commands/features):
 | `<leader>ap` | Actions & prompt library (includes the workflow commands) |
 | `<leader>ai` | Inline prompt (`:CodeCompanion …`) |
 | `<leader>aP` / `<leader>ak` | Open the branch's plan / mark a plan step done |
-| `<leader>ah` | Write a handoff into the plan and continue in a fresh chat |
+| `:LocalPlanClean` | Delete plans for branches that no longer exist (`:LocalPlan` lists them; asks first) |
+| `<leader>aH` | Write a handoff into the plan and continue in a fresh chat |
+| `<leader>ax` | Stop the reply (`q` in the chat also works) |
 | `<leader>ar` | Review the diff (`/review`) |
 
 **The chat pane:** replies on top (title bar shows the model, plan progress and token count), a **Message** box at the bottom. Type there, then `C-s` (or `Enter` in Normal mode) to send · `q` stop the reply · `gr` regenerate · `ga` change model · `gx` clear chat · `C-c` close · `?` all keys.
@@ -240,12 +259,13 @@ For anything the chat can't do (some CLI-only commands/features):
 | `/ask-matt` | Recommend the next command |
 | `/grill` | Pin down a feature, one question at a time |
 | `/to-spec` | Write a spec to `.ai/specs/` |
-| `/to-tickets` | Split a spec into tickets (written only after you approve) |
+| `/to-tickets` | Split a spec into tickets (written by code, numbered in order, only after you reply `approve`) |
 | `/implement .ai/tickets/<file>` | Build one ticket test-first (edit and command tools on) |
+| `/implement .ai/reviews/<file>` | Fix that review's findings (no test phase, no plan step) |
 | `/review` | Two-pass review of the diff → `.ai/reviews/` |
 | `/retro` | Rank tooling improvements → `.ai/retros/` |
 
-**Tools:** chats start read-only (read/search files, changed files, diagnostics, plan updates). Type `@{agent}` in a chat (or use `/implement`) for edits, new/deleted files and commands; each waits for your OK:
+**Tools:** chats start read-only (read/search files, changed files, diagnostics, plan updates). Type `@{agent}` in a chat (or use `/implement`) for edits, new/deleted files and commands; each waits for your OK (`/implement` leaves out `@{agent}`'s question tool: its checks run when the turn ends, so it asks in its reply instead):
 
 | Key (in the chat) | Does |
 |---|---|

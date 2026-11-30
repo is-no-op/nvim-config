@@ -7,6 +7,22 @@ return {
     lazy = true,
     opts = {
       provider = "claude-agent-acp",
+      -- The chat header as agentic draws it, plus the branch plan's progress ("plan:2/5") when there is one.
+      headers = {
+        chat = function(parts, session_state)
+          -- agentic's own header (an internal function: if an update changes it, fall back to the title).
+          local okb, base = pcall(function()
+            return require("agentic.ui.window_decoration")._build_default_header("chat", parts, session_state)
+          end)
+          if not okb or type(base) ~= "string" then
+            base = (parts and parts.title) or ""
+          end
+          local okp, label = pcall(function()
+            return require("workflow.plan").label()
+          end)
+          return (okp and label) and (base .. " | " .. label) or base
+        end,
+      },
       windows = {
         position = "right",
         width = "35%",
@@ -67,6 +83,21 @@ return {
           require("agentic").stop_generation()
         end,
         desc = "Claude chat: stop",
+      },
+      -- The branch plan (.ai/plans/<branch>.md), same keys as nvim-local (lua/workflow/plan.lua).
+      {
+        "<leader>aP",
+        function()
+          require("workflow.plan").open()
+        end,
+        desc = "Plan: open the branch plan",
+      },
+      {
+        "<leader>ak",
+        function()
+          require("workflow.plan").pick_done()
+        end,
+        desc = "Plan: mark a step done",
       },
     },
   },

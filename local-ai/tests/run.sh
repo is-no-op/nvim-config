@@ -52,6 +52,7 @@ run_spec plan_store_spec.lua 60 || failed=1
 run_spec handoff_request_spec.lua 90 || failed=1
 run_spec skills_spec.lua 90 || failed=1
 run_spec review_spec.lua 90 || failed=1
+run_spec test_gate_spec.lua 120 || failed=1
 if [ "$LIVE" -eq 1 ]; then
   port="${NVIM_LOCAL_PORT:-8484}"
   if ! curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then

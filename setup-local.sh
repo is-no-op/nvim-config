@@ -14,7 +14,8 @@
 # identical to the repo copy) stops the script with instructions.
 #
 # Testing only: SETUP_SKIP_PACKAGES=1 skips Homebrew and model downloads (verifies what exists);
-# SETUP_SKIP_PLUGINS=1 skips installing plugins, language servers and parsers.
+# SETUP_SKIP_PLUGINS=1 skips installing plugins, language servers and parsers; SETUP_SKIP_TOOLS=1
+# installs and pins the plugins but skips the language servers and parsers (CI runs the tests with it).
 # Overrides: NVIM_LOCAL_BIN_DIR (launcher dir, default ~/.local/bin). The launcher reads
 # NVIM_LOCAL_PORT and NVIM_LOCAL_LLAMA_SERVER when it runs, so export overrides in your shell profile.
 set -eu -o pipefail
@@ -172,6 +173,8 @@ done
 link "$TARGET/lua/config/lazy.lua" "$LOCAL_SRC/config/lua/config/lazy.lua"
 link "$TARGET/lua/config/ide.lua" "$LOCAL_SRC/config/lua/config/ide.lua"
 link "$TARGET/lua/local_ai" "$LOCAL_SRC/config/lua/local_ai"
+# The branch-plan helpers both setups use (lua/workflow/plan.lua; nvim-local's plan store builds on them).
+link "$TARGET/lua/workflow" "$REPO_DIR/lua/workflow"
 # Guardrails for every nvim-local chat: file/shell safety rules in the system prompt, tool output
 # capped (16 KB, 4,000 tokens), invalid UTF-8 scrubbed. plugin/ files load automatically.
 link "$TARGET/lua/config/codecompanion_guardrails.lua" "$LOCAL_SRC/config/lua/config/codecompanion_guardrails.lua"
@@ -223,10 +226,14 @@ say "Switching plugins to the pinned versions"
 "$NVIM" --headless "+Lazy! restore" +qa || die "Neovim failed while restoring plugin versions."
 cp "$SNAPSHOT" "$LOCK"
 
+if [ "${SETUP_SKIP_TOOLS:-0}" = "1" ]; then
+	say "Skipping language servers, tools and syntax parsers (SETUP_SKIP_TOOLS=1)"
+else
 say "Installing language servers, tools and syntax parsers (the first run takes a few minutes)"
 BOOTSTRAP="$REPO_DIR/scripts/bootstrap.lua" LOCK_SNAPSHOT="$SNAPSHOT" \
 	"$NVIM" --headless "+lua dofile(os.getenv('BOOTSTRAP'))" "+cquit 3" ||
 	die "Some components did not install or verify (see above). Re-running this script usually fixes network hiccups."
+fi
 unset NVIM_APPNAME NVIM_IDE
 fi
 

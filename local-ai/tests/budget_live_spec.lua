@@ -9,7 +9,10 @@ local REAL = 'http://127.0.0.1:' .. (vim.env.NVIM_LOCAL_PORT or '8484') .. '/v1/
 --   /to-tickets (carries the spec text) 3.9k, /implement (agent tools + ticket) 4.2k and /to-spec (carries the
 --   /grill record, since 3.2) -> 4500;
 --   /review passes at the 24k-character diff cap 7.5-7.9k -> 11000 (+1000 reply, inside 16k).
-local CEILING = { read_only = 4000, document = 4500, review = 11000 }
+-- 4.1 (2026-11-29): /implement now carries its ticket (with the spec's examples; capped at 1,500
+--   characters), which the model used to read with a tool call: 4.45k with a realistic ticket -> its
+--   own ceiling of 5000 (a ticket at the cap adds ~200). /to-spec 4.0k, /to-tickets 4.0k.
+local CEILING = { read_only = 4000, document = 4500, implement = 5000, review = 11000 }
 
 local results = { mech = { 0, 0 } }
 local function check(name, cond, extra)
@@ -46,14 +49,21 @@ wf(root .. '/.ai/specs/inventory-export.md', table.concat({
   '## Behaviour', '1. Inventory.total_value() returns the sum of quantity x unit_price over all items, rounded to 2 decimals; 0.00 for an empty inventory.',
   '2. render_table() ends with a line "Total value: <amount>" with exactly 2 decimals.', '3. to_csv() quotes fields with the csv module; a name like Bolt, M6 "zinc" round-trips through csv.reader.',
   '4. to_csv() keeps the header row sku,name,category,quantity,unit_price and uses \\n line endings.', '5. Existing behaviour (low-stock marks, sorting) is unchanged.', '',
+  '## Examples',
+  '- 1: sample() (8 items) → total_value() == 225.60; an empty inventory → 0.00',
+  '- 2: render_table(sample()) → last line "Total value: 225.60"',
+  '- 3: an item named Bolt, M6 "zinc" → csv.reader reads back the same name',
+  '- 4: to_csv(sample()) → first line "sku,name,category,quantity,unit_price", lines end with \\n',
+  '- 5: render_table(sample()) → low-stock rows still marked with *, rows sorted by SKU', '',
   '## Test seams', '- Inventory.total_value() and render_table() called directly with sample().', '- to_csv() output parsed with csv.reader in tests.', '',
   '## Out of scope', '- Currency symbols and locales.', '- Excel-specific formats.', '', '## Open questions', '- none', '',
 }, '\n'))
 wf(root .. '/.ai/tickets/003-table-footer.md', table.concat({
-  '# 003: Table footer with total value', 'depends_on: [002]', '', '## Goal',
+  '# 003: Table footer with total value', 'depends_on: [002]', 'spec: .ai/specs/inventory-export.md (items 2)', '', '## Goal',
   'render_table() ends with a "Total value: <amount>" line using Inventory.total_value(), formatted with exactly 2 decimals.', '',
   '## Acceptance', '- test_render_table_ends_with_total_value: the last line of render_table(sample()) is "Total value: 225.60".',
   '- test_render_table_total_value_empty: an empty inventory ends with "Total value: 0.00".', '- Existing tests in tests/test_store.py still pass.', '',
+  'Examples from the spec (use these exact values in the tests):', '- Spec item 2: render_table(sample()) → last line "Total value: 225.60"', '',
   '## Files', '- inventory/report.py (render_table)', '- tests/test_store.py', '',
 }, '\n'))
 wf(root .. '/.ai/glossary.md', '- **SKU**: stock keeping unit, the item id\n- **Low stock**: quantity at or below reorder_level\n- **Stock value**: quantity x unit_price\n')
@@ -101,7 +111,7 @@ local ok, err = xpcall(function()
   for _, s in ipairs({
     { alias = 'ask-matt', kind = 'read_only' }, { alias = 'grill', kind = 'read_only' }, { alias = 'to-spec', kind = 'document' },
     { alias = 'to-tickets', kind = 'document', arg = '.ai/specs/inventory-export.md' }, { alias = 'retro', kind = 'read_only' },
-    { alias = 'implement', kind = 'document', arg = '.ai/tickets/003-table-footer.md' },
+    { alias = 'implement', kind = 'implement', arg = '.ai/tickets/003-table-footer.md' },
   }) do
     local n = #requests()
     vim.cmd('CodeCompanion /' .. s.alias .. (s.arg and (' ' .. s.arg) or ''))
@@ -116,6 +126,12 @@ local ok, err = xpcall(function()
   local diff = rv.collect_diff(root)
   info(string.format('/review diff: %d chars, %d files shown, %d left out', #diff.text, #diff.files, #diff.omitted))
   local spec = rv.find_spec(root)
+  -- 4.4: the spec pass also carries the last test run (worst case: several failing names).
+  if spec then
+    spec.tests = '`python3 -m unittest -q` failing (FAILED (failures=6)); failing: test_render_empty (tests.test_report.ReportTests.test_render_empty), '
+      .. 'test_render_table (tests.test_report.ReportTests.test_render_table), test_sorted (tests.test_store.StoreTests.test_sorted), '
+      .. 'test_qty (tests.test_store.StoreTests.test_qty), test_zero (tests.test_store.StoreTests.test_zero), test_neg (tests.test_store.StoreTests.test_neg) and 2 more'
+  end
   for _, kind in ipairs({ 'standards', 'spec' }) do
     local doc = kind == 'standards' and { label = 'built-in', text = rv.DEFAULT_STANDARDS } or spec
     local _, model = require('local_ai.lib.llm_request').endpoint(nil)

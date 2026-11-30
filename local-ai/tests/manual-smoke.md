@@ -41,9 +41,9 @@ Record each result as you go: **P** (pass), **F** (fail, note what happened) or 
 | 7 | If no rollover happened in 6: `Do task 2.` and approve edits | Tokens cross 10k: winbar count turns **yellow** plus a "soft warning" message. Past 12k after a turn ends: **hard rollover** to a fresh chat | |
 | 8 | In the fresh chat: `What's done and what's next?` | Answers from the plan alone: task 1 done, names the right next task, mentions files touched. No re-reading needed | |
 | 9 | `<leader>aP` | Latest Handoff describes what actually happened (files, tests), not the original plan text. Under it, a `Facts (auto, …)` line lists the changed files, the commands run and whether they passed, and the steps marked | |
-| 10 | `Do task 3.` and, while it's still answering, press `<leader>ah` | "wait for the current turn/tools to finish" warning; nothing breaks | |
-| 11 | When it finishes, `<leader>ah` | "running handoff (manual handoff)…" → "Context rollover (manual handoff) -> fresh chat seeded…; handoff written by the model". The old chat gets no new turn: the handoff is a separate small request | |
-| 12 | In the fresh chat send `Say OK`, and while it replies press `q` to stop it; then `<leader>ah` | After stopping, a handoff starts straight away (no "already in progress") | |
+| 10 | `Do task 3.` and, while it's still answering, press `<leader>aH` | "wait for the current turn/tools to finish" warning; nothing breaks | |
+| 11 | When it finishes, `<leader>aH` | "running handoff (manual handoff)…" → "Context rollover (manual handoff) -> fresh chat seeded…; handoff written by the model". The old chat gets no new turn: the handoff is a separate small request | |
+| 12 | In the fresh chat send `Say OK`, and while it replies press `q` to stop it; then `<leader>aH` | After stopping, a handoff starts straight away (no "already in progress") | |
 | 13 | In a plain buffer: `:LocalPlanAttach` | Warning: current buffer is not a CodeCompanion chat | |
 | 13b | `<leader>ak` (`:LocalDone`), pick an unfinished step | Picker lists unfinished steps by number; the chosen one becomes `[x]` and Active step moves to the next one. If the chat is past 8k tokens, a post-step rollover starts at once | |
 | 13c | In a chat: `Step 3 is finished.` | "Plan: marked step 3 done from your message" appears as soon as you send it (code marks it, not the model). Questions ("is step 3 done?") and negations mark nothing | |

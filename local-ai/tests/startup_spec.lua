@@ -14,7 +14,14 @@ local ib = chat and chat.ui and (chat.ui.input_bufnr or (chat.ui.input and chat.
 local lines = ib and vim.api.nvim_buf_get_lines(ib, 0, -1, false) or {}
 check('input box starts with the context block', lines[1] == '> Context:', lines)
 check('context block lists update_plan', table.concat(lines, '\n'):find('<tool>update_plan</tool>', 1, true) ~= nil, lines)
-for _, c in ipairs({ 'LocalPlan', 'LocalPlanAttach', 'LocalHandoff', 'LocalDone', 'LocalModel', 'LocalReview' }) do check('command :' .. c, vim.fn.exists(':' .. c) == 2) end
+for _, c in ipairs({ 'LocalPlan', 'LocalPlanAttach', 'LocalHandoff', 'LocalDone', 'LocalModel', 'LocalReview', 'LocalPlanClean' }) do check('command :' .. c, vim.fn.exists(':' .. c) == 2) end
+-- 4.11: the same <leader>a keys as nvim where both have the action (<leader>ah is history there).
+local function rhs(lhs) local m = vim.fn.maparg(vim.g.mapleader .. lhs:gsub('^<leader>', ''), 'n', false, true); return m end
+local aH, ah, ax = rhs('<leader>aH'), rhs('<leader>ah'), rhs('<leader>ax')
+check('<leader>aH is the handoff', aH and (aH.desc or ''):find('handoff', 1, true) ~= nil, aH)
+check('<leader>ah is not the handoff any more', not (ah and (ah.desc or ''):find('handoff', 1, true)), ah)
+check('<leader>ax stops the reply', ax and (ax.desc or ''):find('stop', 1, true) ~= nil, ax)
+check('<leader>aP and <leader>ak keep the plan keys', (rhs('<leader>aP').desc or ''):find('plan', 1, true) ~= nil and (rhs('<leader>ak').desc or ''):find('done', 1, true) ~= nil)
 local title = require('codecompanion.interactions.chat.ui.title')
 local ok_wb, wb = pcall(title.render, chat.bufnr)
 check('chat winbar renders without error', ok_wb and tostring(wb):find('Local chat', 1, true) ~= nil, wb)

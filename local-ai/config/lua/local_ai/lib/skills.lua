@@ -51,11 +51,13 @@ M.ASK_MATT_SYSTEM = table.concat({
 }, "\n")
 
 M.IMPLEMENT_SYSTEM = table.concat({
-  "You are /implement. Build exactly ONE ticket or plan step, test first:",
-  "1. Read the ticket (or the plan step) and only the files it names.",
-  "2. Write or update a test at the seam the ticket or spec names; run the tests and see it fail.",
-  "3. Make the smallest change that passes; run the full test command again.",
-  "4. When the tests pass, mark the plan step done: update_plan with mode='check_step' and step_match set to its number.",
+  "You are /implement. Build exactly ONE ticket or plan step, test first, in two phases; the message says which phase you are in.",
+  "Phase 1 (test): use the ticket below (or the plan step) and read only the files it names.",
+  "  Write or update the acceptance test(s) at the seam it names, using the ticket's examples as the exact inputs and",
+  "  expected values (never compute your own expected values). Change no other file. Run the tests, see the new test",
+  "  fail, then STOP: code shows the user the test and its failure, and you write the code only after they approve.",
+  "Phase 2 (implement): make the smallest change that passes; run the full test command again. When the tests pass, mark",
+  "  the plan step done: update_plan with mode='check_step' and step_match set to its number.",
   "Stay inside this one ticket: no other tickets, no unrelated refactors, no scratch files.",
   "If something blocks you, stop and say what.",
 }, "\n")
@@ -79,6 +81,7 @@ M.GRILL_SYSTEM = table.concat({
   "2. After each answer, record it with update_plan (pass `path`):",
   "   - new or changed domain terms: .ai/glossary.md, mode='append', one line each: '- **Term**: meaning';",
   "   - a decision that would be hard to reverse: .ai/adrs/<next number>-<slug>.md, mode='replace', with '# ADR <n>: <title>', '## Context', '## Decision', '## Consequences'.",
+  "   When a rule involves a calculation, threshold or edge case, ask me for one concrete example (input and expected result) and use my numbers.",
   "3. Don't write a spec, tickets or code. When nothing important is unclear, say so and suggest /to-spec.",
 }, "\n")
 
@@ -89,22 +92,23 @@ M.TO_SPEC_SYSTEM = table.concat({
   "# Spec: <title>",
   "## Problem",
   "## Behaviour (numbered; each item testable)",
+  "## Examples (at least one per Behaviour item, one line each: '- <item number>: <input> → <expected result>', with concrete values;",
+  "   use the examples agreed in /grill; a value you are not sure of goes under Open questions, never a guess)",
   "## Test seams (where tests hook in: functions, CLI, files)",
   "## Out of scope",
   "## Open questions",
   "Use the glossary's terms. Don't invent requirements: put gaps under Open questions.",
-  "Then reply with a 3-line summary and suggest /to-tickets <spec path>.",
+  "Then reply with a 3-line summary and suggest /to-tickets <spec path>. Code then lists the examples for me to check.",
 }, "\n")
 
 M.TO_TICKETS_SYSTEM = table.concat({
   "You are /to-tickets. Split ONE spec into small vertical slices, each testable end to end.",
   "1. The spec is below. Reply with the proposed tickets ONLY, one line each, numbered from the next ticket number.",
   "   Cover only the spec's Behaviour items; nothing from Out of scope or Open questions; at most 4 tickets:",
-  "   NNN-<slug>: <title> | depends_on: <numbers or none> | test: <acceptance test>",
+  "   NNN-<slug>: <title> | covers: <Behaviour item numbers> | depends_on: <numbers or none> | test: <acceptance test>",
   "2. Wait for my approval. Writing tickets before I approve is refused.",
-  "3. After I approve, write each ticket with update_plan, path .ai/tickets/NNN-<slug>.md, mode='replace':",
-  "   '# NNN: <title>', 'depends_on: [..]', '## Goal', '## Acceptance' (test names), '## Files'.",
-  "   Code adds each ticket to the plan's checklist; don't edit the plan yourself.",
+  "3. After I approve, code writes the tickets (with the spec's examples for the items each covers) and adds them",
+  "   to the plan. Don't write or edit them yourself; reply with a one-line summary.",
   "If I ask for changes, show the revised list and wait again.",
 }, "\n")
 
@@ -159,9 +163,80 @@ local function retro_evidence()
   return #text > 5000 and (text:sub(1, 5000) .. "\n[... evidence truncated]") or text
 end
 
+---The ticket /implement works on: the named one, else the one the Active step names.
+---@param named string
+---@return string? rel, string? body
+local function target_ticket(named)
+  local rel = named:match("%S+%.md")
+  if not rel then
+    local id = active_step():match("(%d%d%d%-[%w%-]+)")
+    rel = id and (".ai/tickets/" .. id .. ".md") or nil
+  end
+  if not rel then
+    return nil, nil
+  end
+  local f = io.open(ps().get_plan_info().root .. "/" .. rel, "r")
+  local body = f and f:read("*a") or nil
+  if f then
+    f:close()
+  end
+  return rel, body
+end
+
+M.REVIEW_CHARS = 2400 -- the findings /implement gets when its target is a review (both passes)
+
+---A review as /implement's target (4.5: "fix the findings"): the named report and its sibling from
+---the same review (standards and spec), findings only, capped at M.REVIEW_CHARS.
+---@param rel string ".ai/reviews/<id>-standards.md" or "-spec.md"
+---@return string? text, string[] files
+function M.review_target(rel)
+  local root = ps().get_plan_info().root
+  -- Only files directly under .ai/reviews/ (seen in review: ".ai/reviews/../../x.md" read outside it).
+  if rel:find("..", 1, true) or not rel:match("^%.ai/reviews/[^/]+%.md$") then
+    return nil, {}
+  end
+  local id = rel:match("^(%.ai/reviews/.-)%-standards%.md$") or rel:match("^(%.ai/reviews/.-)%-spec%.md$")
+  local files = id and { id .. "-standards.md", id .. "-spec.md" } or { rel }
+  local parts, found = {}, {}
+  for _, f in ipairs(files) do
+    local fh = io.open(root .. "/" .. f, "r")
+    if fh then
+      local body = fh:read("*a")
+      fh:close()
+      table.insert(found, f)
+      table.insert(parts, "### " .. f .. "\n" .. vim.trim(body))
+    end
+  end
+  if #parts == 0 then
+    return nil, {}
+  end
+  local text = table.concat(parts, "\n\n")
+  if #text > M.REVIEW_CHARS then
+    text = text:sub(1, M.REVIEW_CHARS) .. "\n[... review truncated; read the rest with read_file]"
+  end
+  return text, found
+end
+
+---The ticket's text for /implement's prompt (4.1: its examples are the test values), fenced and
+---capped at 1,500 characters. Empty when there is none.
+---@param rel? string
+---@param body? string
+---@return string
+local function ticket_text(rel, body)
+  if not rel or not body or vim.trim(body) == "" then
+    return ""
+  end
+  body = vim.trim(body)
+  if #body > 1500 then
+    body = body:sub(1, 1500) .. "\n[... ticket truncated; read the rest with read_file]"
+  end
+  -- Fenced: a markdown heading at the start of a line cut the rest of the message off.
+  return "\n\nTicket (" .. rel .. "):\n```markdown\n" .. body .. "\n```"
+end
+
 ---A read-only skill entry (default tools only) with a system prompt and a user prompt builder.
-local function read_only_skill(alias, index, description, system, user_fn)
-  return {
+local function read_only_skill(alias, index, description, system, user_fn, fields)
+  return vim.tbl_extend("force", {
     interaction = "chat",
     description = description,
     opts = { alias = alias, auto_submit = true, index = index },
@@ -169,7 +244,7 @@ local function read_only_skill(alias, index, description, system, user_fn)
       { role = "system", content = system },
       { role = "user", content = user_fn },
     },
-  }
+  }, fields or {})
 end
 
 ---The prompt-library entries, keyed by display name (merged into CodeCompanion's `prompt_library`).
@@ -197,22 +272,67 @@ function M.prompt_library()
       interaction = "chat",
       description = "Build one ticket or plan step test-first, with edit and command tools",
       opts = { alias = "implement", auto_submit = true, index = 21 },
-      tools = { "agent" },
+      tools = { "implement" }, -- the agent tools without ask_questions (codecompanion.lua)
       prompts = {
         { role = "system", content = M.IMPLEMENT_SYSTEM },
         {
           role = "user",
           content = function(context)
             local named = context and type(context.user_prompt) == "string" and vim.trim(context.user_prompt) or ""
+            local gate = require("local_ai.lib.test_gate")
+            local root0 = ps().get_plan_info().root
+            -- 4.5: a review as the target: fix its findings (no test phase, no plan step to mark).
+            local review_rel = (named:match("%S+%.md") or ""):match("^%.ai/reviews/.+%.md$")
+            local review_text, review_files = nil, {}
+            if review_rel then
+              review_text, review_files = M.review_target(review_rel)
+            end
+            if review_text then
+              local baseline = gate.start_check(root0, nil, review_text)
+              local phase = baseline and baseline.blocked and "blocked" or "implement"
+              ps().arm_skill_chat("implement", { review = review_rel, phase = phase, baseline = baseline })
+              local phase_line = phase == "blocked" and gate.blocked_line(baseline)
+                or ("Fixing review findings (" .. table.concat(review_files, ", ") .. "): fix each finding you can confirm in the code "
+                  .. "(each quotes the line it is about); skip a finding that is wrong and say why in one line. Change nothing else. "
+                  .. "Then run the full test command and stop. This is not a plan step: don't mark anything in the plan.")
+              return ps().SKILL_PROMPT_PREFIX .. "\n"
+                .. ps().repo_snapshot()
+                .. "\n\nTarget: the findings of " .. review_rel
+                .. "\n\nReview (" .. table.concat(review_files, " + ") .. "):\n```markdown\n" .. review_text .. "\n```"
+                .. "\n\n" .. phase_line .. gate.start_note(baseline)
+            end
+            local rel, body = target_ticket(named)
+            local approved = gate.approved_in(body)
+            -- Phase 1 (test, checked by code before any code is written) unless the ticket's test
+            -- was approved already, or the project has no tests to run.
+            local root = ps().get_plan_info().root
+            local phase = (approved or not ps()._has_test_setup(root)) and "implement" or "test"
+            local approved_files = approved and vim.split(approved, ",%s*") or nil
+            -- 4.3: run your .ai/test-command first. Tests already failing are named as not this
+            -- ticket's; a suite that can't run stops /implement (on ChatSubmitted, lib/test_gate.lua).
+            local baseline = gate.start_check(root, approved_files, body)
+            if baseline and baseline.blocked then
+              phase = "blocked"
+            end
             -- Code then knows which plan step this chat is for (a bare check_step marks it).
             ps().arm_skill_chat("implement", {
-              ticket = named:match("%S+%.md") or nil,
+              ticket = rel,
               step = tonumber((active_step()):match("^%s*(%d+)")),
+              phase = phase,
+              approved = approved_files,
+              baseline = baseline,
             })
+            local phase_line = phase == "blocked" and gate.blocked_line(baseline)
+              or phase == "test" and "Phase 1 (test): write the acceptance test only, run it, see it fail, and stop."
+              or approved and ("Phase 2 (implement): the acceptance test is already written and approved (" .. approved .. "); implement now.")
+              or "Phase 2 (implement): this project has no test setup, so build it directly."
+            phase_line = phase_line .. gate.start_note(baseline)
             return ps().SKILL_PROMPT_PREFIX .. "\n"
               .. ps().repo_snapshot()
               .. "\n\nTarget: "
               .. (named ~= "" and named or ("the plan's Active step (" .. active_step() .. ")"))
+              .. ticket_text(rel, body)
+              .. "\n\n" .. phase_line
           end,
         },
       },
@@ -248,10 +368,12 @@ function M.prompt_library()
     ["To tickets"] = read_only_skill("to-tickets", 24,
       "Split a spec into vertical-slice tickets; writes .ai/tickets/ only after you approve",
       M.TO_TICKETS_SYSTEM, function(context)
-        ps().arm_ticket_gate() -- the chat about to be created waits for approval before ticket writes
         local named = context and type(context.user_prompt) == "string" and vim.trim(context.user_prompt) or ""
         local specs = ps().repo_state().specs
         local spec = named ~= "" and named or (#specs > 0 and (".ai/specs/" .. specs[#specs]) or "(no spec yet: ask me which)")
+        -- The chat about to be created waits for approval before ticket writes; code copies this
+        -- spec's examples into the tickets it writes.
+        ps().arm_skill_chat("to-tickets", { spec = spec:match("%.md$") and spec or nil })
         local f = io.open(ps().get_plan_info().root .. "/" .. spec, "r")
         local body = f and f:read("*a") or nil
         if f then
@@ -292,7 +414,7 @@ function M.prompt_library()
           .. "\n\nEvidence:\n" .. retro_evidence()
           .. extra(context, "Focus")
           .. "\n\nCode saves your reply to: " .. path
-      end),
+      end, { tools = "none" }), -- 4.5: no tools: the evidence is in the message and code saves the reply (first request 3,976 -> 1,940 tokens of its 4,000)
   }
 end
 

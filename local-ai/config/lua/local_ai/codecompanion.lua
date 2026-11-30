@@ -33,7 +33,11 @@ local state = { current = DEFAULT_MODEL, warming = 0, busy = {} }
 -- Read local-ai/server/presets.ini: ctx-size ([*] default + optional per-model override) and which
 -- model sections exist (a commented-out section, e.g. "; [gemma-4-12b]", is not offered).
 local function load_presets()
-  local path = vim.fn.expand("~/.config/nvim/local-ai/server/presets.ini")
+  -- Found from this file's real location (<repo>/local-ai/config/lua/local_ai/), not a fixed path:
+  -- the repo may be cloned anywhere (seen in CI: a fresh home has no ~/.config/nvim).
+  local src = debug.getinfo(1, "S").source:sub(2)
+  local here = vim.uv.fs_realpath(src) or src
+  local path = vim.fn.fnamemodify(here, ":h:h:h:h") .. "/server/presets.ini"
   local ok, lines = pcall(vim.fn.readfile, path)
   local ctx, sections = {}, {}
   if not ok or type(lines) ~= "table" then
@@ -316,7 +320,29 @@ return {
         end
         local info = ps.get_plan_info()
         vim.cmd.edit(vim.fn.fnameescape(info.plan_path))
+        -- 4.5: plans left behind by branches that are gone (listed only; :LocalPlanClean deletes them).
+        local stale = ps.stale_plans(info.root)
+        if #stale > 0 then
+          vim.notify("Plans for branches that no longer exist: " .. table.concat(stale, ", ") .. " (:LocalPlanClean deletes them)", vim.log.levels.INFO)
+        end
       end, { desc = "Open the active local AI plan file" })
+
+      -- :LocalPlanClean[!]      delete plans for branches that no longer exist (asks first; ! doesn't)
+      vim.api.nvim_create_user_command("LocalPlanClean", function(cmd)
+        local ok, ps = pcall(require, "local_ai.lib.plan_store")
+        if not ok then
+          return vim.notify("LocalPlanClean: local_ai.lib.plan_store not found", vim.log.levels.ERROR)
+        end
+        local stale = ps.stale_plans()
+        if #stale == 0 then
+          return vim.notify("LocalPlanClean: no plans for branches that no longer exist.", vim.log.levels.INFO)
+        end
+        if not cmd.bang and vim.fn.confirm("Delete " .. #stale .. " plan(s)?\n" .. table.concat(stale, "\n"), "&Delete\n&Cancel", 2) ~= 1 then
+          return vim.notify("LocalPlanClean: nothing deleted.", vim.log.levels.INFO)
+        end
+        local deleted = ps.clean_stale_plans(nil, stale)
+        vim.notify("LocalPlanClean: deleted " .. table.concat(deleted, ", "), vim.log.levels.INFO)
+      end, { bang = true, desc = "Delete local AI plans for branches that no longer exist" })
 
       -- :LocalPlanAttach        attach the active plan to the current chat buffer
       vim.api.nvim_create_user_command("LocalPlanAttach", function()
@@ -540,6 +566,33 @@ return {
               },
               approval_mode = "ask",
             },
+            groups = {
+              -- /implement's tools: CodeCompanion's agent group (same system prompt and tools)
+              -- without ask_questions. That tool keeps the turn open until you answer it in the chat,
+              -- but /implement's checks run when the turn ends and code asks for your approval
+              -- itself (seen live: the model asked "should the test cover ...?" and the turn never
+              -- ended). `@{agent}` in your own chats keeps ask_questions.
+              implement = {
+                description = "Agent tools for /implement (no ask_questions)",
+                system_prompt = function(group, ctx)
+                  local agent = require("codecompanion.config").interactions.chat.tools.groups.agent
+                  return agent.system_prompt(group, ctx)
+                end,
+                tools = {
+                  "create_file",
+                  "delete_file",
+                  "edit_file",
+                  "file_search",
+                  "get_changed_files",
+                  "get_diagnostics",
+                  "grep_search",
+                  "overwrite_file",
+                  "read_file",
+                  "run_command",
+                },
+                opts = { collapse_tools = true, ignore_system_prompt = true, ignore_tool_system_prompt = true },
+              },
+            },
             read_file = { opts = { require_approval_before = false } },
             grep_search = { opts = { require_approval_before = false } },
             file_search = { opts = { require_approval_before = false } },
@@ -697,7 +750,26 @@ return {
       { "<leader>aa", "<cmd>CodeCompanionChat Add<cr>", mode = "v", desc = "Local chat: add selection" },
       { "<leader>an", "<cmd>CodeCompanionChat<cr>", desc = "Local chat: new chat" },
       { "<leader>am", switch_model, desc = "Local chat: switch model" },
-      { "<leader>ah", "<cmd>LocalHandoff<cr>", desc = "Local chat: handoff & rollover" },
+      -- Same keys as `nvim` where both have the action: <leader>ah is chat history there, so the
+      -- handoff is <leader>aH here; <leader>ax stops the reply in both (q also works in the chat).
+      { "<leader>aH", "<cmd>LocalHandoff<cr>", desc = "Local chat: handoff & rollover" },
+      {
+        "<leader>ax",
+        function()
+          local ok, cc = pcall(require, "codecompanion")
+          if not ok then
+            return
+          end
+          local okb, here = pcall(cc.buf_get_chat, vim.api.nvim_get_current_buf())
+          local chat = (okb and type(here) == "table") and here or cc.last_chat()
+          if chat and (chat.current_request or chat._turn_in_progress) then
+            chat:stop()
+          else
+            vim.notify("Local chat: no reply to stop.", vim.log.levels.INFO)
+          end
+        end,
+        desc = "Local chat: stop the reply",
+      },
       { "<leader>aP", "<cmd>LocalPlan<cr>", desc = "Local AI: open active plan" },
       { "<leader>ak", "<cmd>LocalDone<cr>", desc = "Local AI: mark a plan step done" },
       { "<leader>ar", "<cmd>LocalReview<cr>", desc = "Local AI: review the diff (two passes)" },

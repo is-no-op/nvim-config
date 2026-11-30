@@ -51,6 +51,7 @@ local state = {
   stopped_at = {}, -- [bufnr] = when the chat was last stopped (`q`, watchdog, emergency)
   stop_next_submit = {}, -- [bufnr] = emergency fired between tool rounds: stop the automatic resend
   emergency = {}, -- [bufnr] = estimated tokens when the mid-turn emergency stop fired
+  emergency_skipped = {}, -- [bufnr] = why the last emergency check over the limit did nothing (diagnostics)
   lock = nil, -- { bufnr = integer, started_at = integer }
   last_rollover_at = 0,
 }
@@ -211,6 +212,9 @@ local function release_lock(bufnr)
     state.lock = nil
   end
   if bufnr then
+    -- Whatever ended the handoff (done, stopped with q, failed, stale), a later emergency check must be
+    -- able to fire again; a rolled-over chat is skipped by its rolled_over flag anyway.
+    state.emergency[bufnr] = nil
     state.phase[bufnr] = nil
     state.handoff_reason[bufnr] = nil
     state.handoff_id[bufnr] = nil
@@ -233,6 +237,7 @@ local function clear_buf_state(bufnr)
   state.turn1_tool_rounds[bufnr] = nil
   state.rolled_over[bufnr] = nil
   state.emergency[bufnr] = nil
+  state.emergency_skipped[bufnr] = nil
   state.stopped_at[bufnr] = nil
   state.stop_next_submit[bufnr] = nil
   release_lock(bufnr)
@@ -401,6 +406,8 @@ local function open_fresh_chat(old_bufnr, reason, source)
     local ok_cc, cc = pcall(require, "codecompanion")
     local new_chat = nil
 
+    -- An /implement chat's ticket and test-check state carry over to the fresh chat.
+    pcall(plan_store.inherit_skill, old_bufnr)
     if ok_cc and type(cc.chat) == "function" then
       local ok_open, res = pcall(cc.chat)
       if ok_open then
@@ -631,6 +638,14 @@ function M.handoff(bufnr, opts)
   return true
 end
 
+---Is a handoff running (anywhere), or has `bufnr` already been rolled over? Then other code must not
+---send `bufnr` anything (/implement's repair round, plan 4.3).
+---@param bufnr? integer
+---@return boolean
+function M.handoff_active(bufnr)
+  return is_locked() or (bufnr ~= nil and (state.phase[bufnr] ~= nil or state.rolled_over[bufnr] == true))
+end
+
 ---Mid-turn emergency: stop the agent loop and hand off before the chat overflows the context.
 ---Runs after every request and tool round, not only when a turn finishes.
 ---@param bufnr integer
@@ -638,11 +653,18 @@ local function emergency_check(bufnr)
   if not config.enabled or not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
-  if state.emergency[bufnr] or state.phase[bufnr] or state.rolled_over[bufnr] or is_locked() then
-    return
-  end
   local estimate = M.estimate_tokens(bufnr)
   if estimate < config.emergency_tokens then
+    return
+  end
+  -- Over the limit but nothing to do now: say why (seen live in --session: a chat went from ~12k to
+  -- 16.2k mid-turn with no emergency stop, and nothing showed why).
+  local skip = (state.emergency[bufnr] and "an emergency handoff is already under way")
+    or (state.phase[bufnr] and ("this chat is in handoff phase " .. tostring(state.phase[bufnr])))
+    or (state.rolled_over[bufnr] and "this chat was already rolled over")
+    or (is_locked() and "another handoff holds the lock")
+  if skip then
+    state.emergency_skipped[bufnr] = { estimate = estimate, why = skip, at = vim.uv.now() }
     return
   end
   state.emergency[bufnr] = estimate
@@ -673,10 +695,24 @@ local function emergency_check(bufnr)
     state.submitting[bufnr] = false
     state.tools_running[bufnr] = false
     plan_store.consume_step_completed(bufnr)
-    M.handoff(bufnr, { manual = false, reason = string.format("emergency @ ~%s mid-turn", fmt_tokens(estimate)) })
+    local started = M.handoff(bufnr, { manual = false, reason = string.format("emergency @ ~%s mid-turn", fmt_tokens(estimate)) })
+    if not started then
+      -- The handoff didn't start (e.g. another handoff held the lock). Clear the flag, or this chat
+      -- is never checked again and grows to the context limit; the next tool round or turn end
+      -- checks again.
+      state.emergency[bufnr] = nil
+      state.emergency_skipped[bufnr] = { estimate = estimate, why = "the emergency handoff didn't start", at = vim.uv.now() }
+    end
   end, 1500)
 end
 M._emergency_check = emergency_check -- exposed for tests
+
+---Diagnostics for one chat: the emergency flag and why the last check over the limit did nothing.
+---@param bufnr integer
+---@return { emergency?: integer, skipped?: { estimate: integer, why: string, at: integer }, phase?: string, locked: boolean }
+function M.debug_state(bufnr)
+  return { emergency = state.emergency[bufnr], skipped = state.emergency_skipped[bufnr], phase = state.phase[bufnr], locked = is_locked() }
+end
 
 ---Called after the user marks a step done outside the chat (:LocalDone). If the chat is idle and
 ---already past post_step_tokens, start the post-step handoff now; otherwise the step flag waits
