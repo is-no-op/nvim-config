@@ -1,0 +1,145 @@
+#!/bin/bash
+# nvim-local: Neovim with a local LLM (llama-server router mode) in the right-hand chat pane.
+# Installed by setup-local.sh as a symlink: ~/.local/bin/nvim-local -> <repo>/local-ai/bin/nvim-local
+#   Config:  ~/.config/nvim-local   (NVIM_APPNAME=nvim-local; links into the repo, see setup-local.sh)
+#   Server:  llama-server (router mode) on 127.0.0.1:$NVIM_LOCAL_PORT, started on the first
+#            nvim-local launch and stopped when the last nvim-local exits. Models are defined in
+#            local-ai/server/presets.ini; only one stays loaded at a time (--models-max 1), and
+#            picking another model in chat swaps it (old child process killed, RAM returned to macOS).
+#   Logs:    ~/.local/state/nvim-local/server.log
+# bash 3.2 compatible.
+set -u
+
+PORT="${NVIM_LOCAL_PORT:-8484}"
+LLAMA_SERVER="${NVIM_LOCAL_LLAMA_SERVER:-$(command -v llama-server 2>/dev/null)}"
+
+# Locate presets.ini next to this script in the repo (follow the ~/.local/bin symlink).
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+PRESETS="$(CDPATH='' cd -- "$(dirname -- "$self")/../server" 2>/dev/null && pwd -P)/presets.ini"
+
+case "${XDG_STATE_HOME:-/}" in
+/*) ;;
+*)
+  echo "nvim-local: XDG_STATE_HOME must be an absolute path (got '$XDG_STATE_HOME')." >&2
+  exit 1
+  ;;
+esac
+case "$PORT" in
+'' | *[!0-9]*)
+  echo "nvim-local: NVIM_LOCAL_PORT must be a number (got '$PORT')." >&2
+  exit 1
+  ;;
+esac
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/nvim-local"
+# Per-port state, so instances using different NVIM_LOCAL_PORT values each manage their own server.
+CLIENTS="$STATE/clients-$PORT"
+PIDFILE="$STATE/server-$PORT.pid"
+LOCKDIR="$STATE/lock-$PORT"
+
+mkdir -p "$CLIENTS" || exit 1
+
+lock() {
+  local i=0
+  until mkdir "$LOCKDIR" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge 300 ]; then # ~30s (a holder may be waiting up to ~15s for the server to exit): assume it crashed
+      rm -rf "$LOCKDIR"
+      i=0
+    fi
+    sleep 0.1
+  done
+}
+unlock() { rmdir "$LOCKDIR" 2>/dev/null; }
+
+# Our server = the pid in PIDFILE, still alive, and still our llama-server on this port (pids get reused).
+server_pid() {
+  local pid
+  pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+  case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+  ps -p "$pid" -o command= 2>/dev/null | grep -q "llama-server.*--port $PORT" || return 1
+  echo "$pid"
+}
+
+port_in_use() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
+
+start_server() {
+  server_pid >/dev/null && return 0
+  # A server that is still shutting down (e.g. one we just stopped) can hold the port briefly.
+  local i=0
+  while port_in_use && [ "$i" -lt 50 ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if port_in_use; then
+    echo "nvim-local: port $PORT is in use by another program; not starting the model server." >&2
+    echo "            Set NVIM_LOCAL_PORT to use a different port." >&2
+    return 1
+  fi
+  if [ -z "$LLAMA_SERVER" ] || [ ! -x "$LLAMA_SERVER" ] || [ ! -f "$PRESETS" ]; then
+    echo "nvim-local: llama-server or $PRESETS not found; chat will not work." >&2
+    return 1
+  fi
+  # --offline / HF_HUB_OFFLINE: only use already-downloaded GGUFs; never reach the network.
+  # --models-preset: defines models and per-model flags (including load-on-startup = true for default).
+  # --models-max 1: unload the active model child process before loading another, freeing all RAM.
+  HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 nohup "$LLAMA_SERVER" \
+    --host 127.0.0.1 --port "$PORT" \
+    --cors-origins localhost \
+    --offline \
+    --models-preset "$PRESETS" \
+    --models-max 1 \
+    >>"$STATE/server.log" 2>&1 </dev/null &  
+    echo $! >"$PIDFILE"
+  disown $! 2>/dev/null # no "Terminated" job notice when we stop it later
+}
+
+prune_clients() {
+  local f
+  for f in "$CLIENTS"/*; do
+    [ -e "$f" ] || continue
+    kill -0 "${f##*/}" 2>/dev/null || rm -f "$f"
+  done
+}
+
+stop_server_if_unused() {
+  local pid
+  prune_clients
+  if [ -z "$(ls -A "$CLIENTS" 2>/dev/null)" ] && pid=$(server_pid); then
+    kill "$pid" 2>/dev/null
+    # Wait for it to exit (and free the port) so a window opened right after can start a new one.
+    local i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 75 ]; do
+      sleep 0.2
+      i=$((i + 1))
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    rm -f "$PIDFILE"
+  fi
+}
+
+cleanup() {
+  trap - EXIT HUP INT TERM
+  rm -f "$CLIENTS/$$"
+  lock
+  stop_server_if_unused
+  unlock
+}
+
+lock
+prune_clients
+touch "$CLIENTS/$$"
+start_server
+unlock
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+export NVIM_LOCAL_PORT="$PORT"
+NVIM_APPNAME=nvim-local nvim "$@"

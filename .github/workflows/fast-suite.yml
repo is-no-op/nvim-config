@@ -1,0 +1,47 @@
+# nvim-local's fast suite on every pull request: Neovim with the pinned plugins on a macOS Apple
+# Silicon runner, a fake model server, no real model (local-ai/tests/run.sh, ~1-2 min of tests).
+name: Fast suite
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-suite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-suite:
+    name: nvim-local fast suite (no model)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # setup-local.sh checks for llama-server even when it doesn't download models.
+      - name: Install Neovim and llama.cpp
+        run: |
+          brew install neovim llama.cpp
+          nvim --version | head -1
+
+      # Plugins at the versions in lazy-lock.json; no language servers or parsers (the tests don't
+      # need them), no Homebrew bundle, no model.
+      - name: Set up nvim-local
+        env:
+          SETUP_SKIP_PACKAGES: "1"
+          SETUP_SKIP_TOOLS: "1"
+        run: ./setup-local.sh --no-models
+
+      - name: Fast suite
+        run: local-ai/tests/run.sh
