@@ -1,0 +1,15 @@
+tt.*
+.tests
+doc/tags
+debug
+.repro
+foo.*
+*.log
+data
+docs/cheatsheet.html
+__pycache__/
+
+# nvim-local: local eval runs and dev notes (not published)
+local-ai/eval/
+local-ai/eval-*.tgz
+local-ai/PLAN.md

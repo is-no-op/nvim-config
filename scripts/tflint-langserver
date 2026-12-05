@@ -1,0 +1,35 @@
+#!/bin/sh
+# tflint's language server for Neovim, without leaked plugin processes.
+#
+# `tflint --langserver` starts its rule plugins as child processes (`tflint --act-as-bundled-plugin`,
+# ~12 MB each). When tflint is killed, or Neovim is (tflint then sees its input end), tflint exits
+# without stopping them and they run on, orphaned, until the Mac restarts. Neovim starts each language
+# server in a process group of its own, so this script runs tflint, waits for it, and then signals the
+# whole group: tflint and every plugin it started, however tflint ended.
+#
+# Started outside a process group of its own (not by Neovim), it just runs tflint: signalling the
+# group would reach whatever started it. TFLINT overrides the tflint command (tests).
+# POSIX sh; macOS /bin/sh is bash 3.2.
+set -u
+tflint="${TFLINT:-tflint}"
+if [ "$(ps -o pgid= -p $$ | tr -d ' ')" != "$$" ]; then
+  exec "$tflint" --langserver "$@"
+fi
+
+stop_group() {
+  trap '' TERM HUP INT
+  kill -TERM 0 2>/dev/null
+}
+
+# A background command's input is /dev/null unless redirected: hand tflint this script's input on fd 3.
+exec 3<&0
+"$tflint" --langserver "$@" <&3 3<&- &
+child=$!
+exec 3<&-
+trap 'stop_group; exit 143' TERM
+trap 'stop_group; exit 129' HUP
+trap 'stop_group; exit 130' INT
+wait "$child"
+status=$?
+stop_group
+exit "$status"

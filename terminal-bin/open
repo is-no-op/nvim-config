@@ -1,0 +1,49 @@
+#!/bin/bash
+# `open` inside the Neovim IDE's bottom terminal. lua/config/ide.lua puts this directory first on
+# that terminal's PATH, so it shadows macOS's /usr/bin/open there and nowhere else.
+#
+#   open main.tf notes.md     text files (and files that don't exist yet) open in the editor pane
+#                             of the Neovim that owns this terminal, which takes focus
+#   open .   open https://…   unchanged: directories, URLs, binary files (images, PDFs, …) and any
+#   open photo.png            command with options (open -a App …, open -R …) go to /usr/bin/open
+#
+# Outside Neovim ($NVIM unset) it is plain /usr/bin/open. To send a text file to its macOS app,
+# run /usr/bin/open directly (or use -a).
+# bash 3.2 compatible (macOS /bin/bash).
+
+sys_open=/usr/bin/open
+
+[ -n "${NVIM:-}" ] && [ $# -gt 0 ] || exec "$sys_open" "$@"
+for a in "$@"; do
+	case $a in
+	-* | '') exec "$sys_open" "$@" ;; # options are /usr/bin/open's to parse
+	esac
+done
+
+editor=()
+system=()
+for a in "$@"; do
+	if [ -d "$a" ]; then
+		system+=("$a")
+	elif [ -e "$a" ]; then
+		# `file` calls empty files binary; they're new text files here
+		if [ -s "$a" ] && [ "$(file -b -L --mime-encoding -- "$a" 2>/dev/null)" = binary ]; then
+			system+=("$a")
+		else
+			editor+=("$a")
+		fi
+	elif [[ $a =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+		system+=("$a") # URL: https://…, mailto:…, x-apple.systempreferences:…
+	else
+		editor+=("$a") # doesn't exist yet: new buffer, like `nvim newfile`
+	fi
+done
+
+status=0
+if [ ${#system[@]} -gt 0 ]; then
+	"$sys_open" "${system[@]}" || status=$?
+fi
+if [ ${#editor[@]} -gt 0 ]; then
+	nvim -l "$(dirname -- "$0")/../scripts/open-in-editor.lua" "${editor[@]}" || status=$?
+fi
+exit "$status"

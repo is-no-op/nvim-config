@@ -1,0 +1,4 @@
+# Extra tools for nvim-local (the local-model variant). Installed by setup-local.sh via `brew bundle`,
+# in addition to the main Brewfile.
+
+brew "llama.cpp"  # llama-server (the local model server, router mode) and `llama download`
